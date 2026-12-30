@@ -22,7 +22,7 @@ test("local application preferences and recent packages persist outside Package 
 
   await application.updatePreferences({
     language: "zh_hant",
-    renderer: "wasm",
+    renderer: "svg",
     theme: "system",
   });
   await application.recordPackage({
@@ -47,7 +47,7 @@ test("local application preferences and recent packages persist outside Package 
   const restored = await LocalApplicationState.open({ statePath });
   assert.deepEqual(restored.preferences, {
     language: "zh_hant",
-    renderer: "wasm",
+    renderer: "svg",
     theme: "system",
   });
   assert.deepEqual(restored.recentPackages, [
@@ -85,7 +85,7 @@ test("local application preferences reject unsupported values without mutation",
   );
   assert.deepEqual(application.preferences, {
     language: "",
-    renderer: "svg",
+    renderer: "wasm",
     theme: "dark",
   });
 });

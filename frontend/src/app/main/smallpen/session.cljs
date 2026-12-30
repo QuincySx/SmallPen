@@ -109,7 +109,7 @@
      :is-demo false
      :is-muted false
      :props {:onboarding-viewed true
-             :renderer (or (some-> renderer keyword) :svg)
+             :renderer (or (some-> renderer keyword) :wasm)
              :v2-info-shown true
              :workspace-visited true}}))
 

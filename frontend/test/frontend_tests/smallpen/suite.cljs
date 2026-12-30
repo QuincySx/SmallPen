@@ -8,6 +8,7 @@
   upstream except for one hook."
   (:require
    [frontend-tests.smallpen.colorpicker-reference-input-test]
+   [frontend-tests.smallpen.headless-spbs-test]
    [frontend-tests.smallpen.history-test]
    [frontend-tests.smallpen.home-test]
    [frontend-tests.smallpen.interactions-test]
@@ -26,6 +27,7 @@
 
 (def test-namespaces
   ['frontend-tests.smallpen.colorpicker-reference-input-test
+   'frontend-tests.smallpen.headless-spbs-test
    'frontend-tests.smallpen.history-test
    'frontend-tests.smallpen.home-test
    'frontend-tests.smallpen.interactions-test

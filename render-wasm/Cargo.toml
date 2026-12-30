@@ -9,11 +9,13 @@ description = "Wasm-based canvas renderer for Penpot"
 build = "build.rs"
 
 [features]
-default = []
+default = ["spbs-direct"]
 stats = []
 profile = ["profile-macros", "profile-raf"]
 profile-macros = []
 profile-raf = []
+spbs = []
+spbs-direct = ["spbs"]
 
 [[bin]]
 name = "render_wasm"

@@ -7,6 +7,8 @@ mod mem;
 mod performance;
 mod render;
 mod shapes;
+#[cfg(feature = "spbs")]
+mod spbs;
 mod state;
 mod tiles;
 mod ui;

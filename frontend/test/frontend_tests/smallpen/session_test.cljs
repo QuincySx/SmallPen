@@ -63,7 +63,7 @@
         member  (session/member fixture/snapshot)]
     (t/is (= session/local-team-id (:default-team-id profile)))
     (t/is (= fixture/project-id (:default-project-id profile)))
-    (t/is (= :svg (get-in profile [:props :renderer])))
+    (t/is (= :wasm (get-in profile [:props :renderer])))
     (t/is (true? (get-in profile [:props :workspace-visited])))
     (t/is (= session/local-team-id (:id team)))
     (t/is (true? (get-in team [:permissions :can-edit])))

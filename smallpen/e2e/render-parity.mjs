@@ -274,15 +274,12 @@ async function main() {
       if (response.status() >= 400)
         errors.push(`${response.status()} ${response.url()}`);
     });
-    for (const mode of ["svg", "webgl"]) {
-      await page.goto(web.workspaceUrl);
+    for (const mode of ["webgl", "svg"]) {
+      const targetUrl = new URL(web.workspaceUrl);
+      if (mode === "svg") targetUrl.searchParams.set("wasm", "false");
+      await page.goto(targetUrl.href);
       await page.getByTestId("layer-row").first().waitFor({ timeout: 60_000 });
       if (mode === "webgl") {
-        await page
-          .getByRole("button", { name: "Main menu", exact: true })
-          .click();
-        await page.getByTestId("preferences").click();
-        await page.getByText(/Enable WebGL/i).click();
         await page.locator("canvas#render").waitFor({ timeout: 60_000 });
       }
       await selectBoard(page, "Render parity");

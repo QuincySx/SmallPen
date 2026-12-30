@@ -40,6 +40,61 @@
   [shape]
   (write-host-properties! (serialize-shape/serialize-shape shape) nil))
 
+(def ^:const SPBS-ABI-VERSION 1)
+(def ^:const SPBS-CAP-INTEGRATED-TX 1)
+(def ^:const SPBS-CAP-DIRECT-DRAW 2)
+(def ^:const SPBS-CAP-MULTI-OP 4)
+(def ^:const SPBS-CAP-DIRTY-REPAINT 8)
+
+(defn get-spbs-capabilities
+  "Inspects the loaded WASM module for opt-in SPBS exports and ABI version.
+  Returns `{:available false}` when absent or incompatible."
+  []
+  (let [^js module wasm/internal-module]
+    (if (and (some? module)
+             (fn? (unchecked-get module "_spbs_abi_version"))
+             (fn? (unchecked-get module "_spbs_capabilities"))
+             (fn? (unchecked-get module "_spbs_load"))
+             (fn? (unchecked-get module "_spbs_execute"))
+             (fn? (unchecked-get module "_spbs_read_receipt"))
+             (fn? (unchecked-get module "_spbs_read_columns"))
+             (fn? (unchecked-get module "_spbs_reset")))
+      (let [abi  (unsigned-bit-shift-right (h/call module "_spbs_abi_version") 0)
+            caps (unsigned-bit-shift-right (h/call module "_spbs_capabilities") 0)]
+        (if (= abi SPBS-ABI-VERSION)
+          {:available     (not (zero? (bit-and caps SPBS-CAP-INTEGRATED-TX)))
+           :direct-draw   (not (zero? (bit-and caps SPBS-CAP-DIRECT-DRAW)))
+           :multi-op      (not (zero? (bit-and caps SPBS-CAP-MULTI-OP)))
+           :dirty-repaint (not (zero? (bit-and caps SPBS-CAP-DIRTY-REPAINT)))
+           :abi-version   abi
+           :capabilities  caps}
+          {:available     false
+           :direct-draw   false
+           :multi-op      false
+           :dirty-repaint false
+           :abi-version   abi
+           :capabilities  0}))
+      {:available     false
+       :direct-draw   false
+       :multi-op      false
+       :dirty-repaint false
+       :abi-version   0
+       :capabilities  0})))
+
+(defn reset-spbs-session
+  "Releases any resident SPBS session state inside the WASM module."
+  []
+  (let [^js module wasm/internal-module]
+    (when (and (some? module)
+               (fn? (unchecked-get module "_spbs_reset")))
+      (h/call module "_spbs_reset"))))
+
+(defn- prepare-export-shape
+  [shape opts]
+  (if (and (:for-export opts) (:hide-fill-on-export shape))
+    (assoc shape :fills [])
+    shape))
+
 (defn serialize-scene!
   "Loads every shape of an `objects` map into the WASM design state. Resets the
   shapes pool first so repeated exports don't accumulate into the shared
@@ -49,8 +104,15 @@
    (serialize-scene! objects nil))
   ([objects opts]
    (h/call wasm/internal-module "_init_shapes_pool" (count objects))
-   (if (:include-layout? opts)
-     (doseq [shape (serialize-shape/serialize-shapes-batch (vec (vals objects)) opts)]
-       (select/use-shape (:id shape))
-       (write-host-properties! shape opts))
-     (run! set-shape! (vals objects)))))
+   (h/call wasm/internal-module "_begin_loading")
+   (try
+     (if (:include-layout? opts)
+       (let [shapes     (mapv #(prepare-export-shape % opts) (vals objects))
+             batch-opts (assoc opts :include-fills-strokes? true)]
+         (doseq [shape (serialize-shape/serialize-shapes-batch shapes batch-opts)]
+           (when (= :text (:type shape))
+             (select/use-shape (:id shape))
+             (text/set-shape-text! (:content shape)))))
+       (run! set-shape! (vals objects)))
+     (finally
+       (h/call wasm/internal-module "_end_loading")))))

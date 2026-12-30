@@ -30,6 +30,11 @@ pub(crate) struct State {
     pub loading: bool,
     /// Progressive multi-page PDF export (begin / add-page / finish).
     pub pdf_export: Option<crate::render::pdf::PdfExportSession>,
+    /// Resident SPBS v1 session (opt-in feature).
+    #[cfg(feature = "spbs")]
+    pub spbs: Option<crate::spbs::SpbsSession>,
+    #[cfg(feature = "spbs")]
+    pub spbs_next_token: u64,
 }
 
 impl State {
@@ -41,6 +46,10 @@ impl State {
             saved_shapes: None,
             loading: false,
             pdf_export: None,
+            #[cfg(feature = "spbs")]
+            spbs: None,
+            #[cfg(feature = "spbs")]
+            spbs_next_token: 0,
         }
     }
 
@@ -219,6 +228,12 @@ impl State {
     }
 
     pub fn init_shapes_pool(&mut self, capacity: usize) {
+        #[cfg(feature = "spbs")]
+        {
+            // Pool reset releases any resident SPBS session and advances token.
+            self.spbs = None;
+            self.spbs_next_token = self.spbs_next_token.checked_add(1).unwrap_or(1);
+        }
         self.shapes.initialize(capacity);
     }
 

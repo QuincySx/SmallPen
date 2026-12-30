@@ -190,7 +190,8 @@
                                   builtinFonts app.main.smallpen.headless/builtin-fonts
                                   describe app.main.smallpen.headless/describe-request
                                   errorDetails app.main.smallpen.headless/error-details
-                                  fixSizing app.main.smallpen.headless/fix-sizing}}}
+                                  fixSizing app.main.smallpen.headless/fix-sizing
+                                  createSpbsSession app.main.smallpen.headless/create-spbs-session}}}
    :compiler-options {:output-feature-set :es2020
                       :warnings {:fn-deprecated false}}
    :release {:compiler-options {:optimizations :simple}}}

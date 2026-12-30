@@ -129,6 +129,31 @@ test("the local HTTP bridge compiles and commits a Penpot opacity edit", async (
   );
   assert.deepEqual(opened.capabilities, SMALLPEN_RUNTIME_CAPABILITIES);
   assert.deepEqual(opened.formatCapabilities, SMALLPEN_FORMAT_CAPABILITIES);
+  const route = await fetch(`${baseUrl}/v1/workspace/route`).then((r) => r.json());
+  assert.deepEqual(route, {
+    fileId: opened.runtime.file,
+    pageId: opened.runtime.pages.scr_roundtrip.pres_desktop,
+    packageSessionId: opened.packageSessionId,
+  });
+  const editor = await fetch(`${baseUrl}/v1/workspace?view=editor`).then((r) => r.json());
+  const { reverseNodes, reverseComponentNodes, ...forward } = opened.runtime;
+  assert.ok(reverseNodes && reverseComponentNodes);
+  assert.deepEqual(editor, { ...opened, runtime: forward });
+  const packed = await fetch(`${baseUrl}/v1/workspace?view=editor&encoding=rows-v1`).then((r) => r.json());
+  const { attributes, trees } = packed.editorRows;
+  assert.ok(trees.length > 0);
+  for (const [path, runtimePath, rows] of trees) {
+    const tree = path.reduce((obj, key) => obj[key], packed.entries);
+    const ids = runtimePath.reduce((obj, key) => obj[key], packed.runtime);
+    tree.nodes = Object.fromEntries(rows.map(([id, uuid, index, children]) => {
+      ids[id] = uuid;
+      const node = { ...attributes[index], id };
+      if (children) node.children = children.map((offset) => rows[offset][0]);
+      return [id, node];
+    }));
+  }
+  delete packed.editorRows;
+  assert.deepEqual(packed, editor);
   const response = await fetch(`${baseUrl}/v1/penpot/commit`, {
     body: JSON.stringify({
       baseRevision: opened.revision,
@@ -504,7 +529,7 @@ test("the local HTTP bridge exposes durable application preferences and recent P
   );
   assert.deepEqual(application.preferences, {
     language: "",
-    renderer: "svg",
+    renderer: "wasm",
     theme: "dark",
   });
   assert.equal(application.recentPackages.length, 1);
@@ -516,7 +541,7 @@ test("the local HTTP bridge exposes durable application preferences and recent P
   const preferences = await fetch(`${service.url}/v1/preferences`, {
     body: JSON.stringify({
       language: "zh_hant",
-      renderer: "wasm",
+      renderer: "svg",
       theme: "system",
     }),
     headers: { "content-type": "application/json" },
@@ -534,7 +559,7 @@ test("the local HTTP bridge exposes durable application preferences and recent P
   );
   assert.deepEqual(application.preferences, {
     language: "zh_hant",
-    renderer: "wasm",
+    renderer: "svg",
     theme: "system",
   });
   assert.deepEqual(
@@ -1111,6 +1136,22 @@ test("a Penpot page made in the App is a new canvas that persists across reloads
   );
   const canvas = reloaded.runtime.canvases.find(({ pageId }) => pageId === runtimeId);
   assert.deepEqual([canvas.name, canvas.boards], ["Second Page", []], "the page keeps its Penpot id");
+
+  const loadPage = (id) => fetch(
+    `${service.url}/v1/workspace?view=editor&page-id=${id}`,
+  ).then((response) => response.json());
+  const partial = await loadPage(runtimeId);
+  const original = reloaded.runtime.canvases.find((item) => item.pageId !== runtimeId);
+  const path = reloaded.manifest.entries.screens[0];
+  assert.equal(partial.runtime.canvases.find((item) => item.pageId === original.pageId).deferred, true);
+  assert.equal(partial.entries[path], undefined);
+  assert.equal(partial.runtime.nodes.scr_roundtrip, undefined);
+  const loaded = await loadPage(original.pageId);
+  assert.deepEqual(loaded.runtime.nodes.scr_roundtrip, reloaded.runtime.nodes.scr_roundtrip);
+  assert.equal(loaded.entries[path].presentations[0].nodes.node_rectangle.opacity,
+    reloaded.entries[path].presentations[0].nodes.node_rectangle.opacity);
+  assert.equal(loaded.revision, partial.revision);
+  assert.ok((await loadPage("unknown")).entries[path]);
 
   const renamed = await fetch(`${service.url}/v1/penpot/commit`, {
     body: JSON.stringify({

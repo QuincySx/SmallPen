@@ -15,7 +15,7 @@ const renderers = new Set(["svg", "wasm"]);
 const themes = new Set(["dark", "light", "system"]);
 const defaultPreferences = Object.freeze({
   language: "",
-  renderer: "svg",
+  renderer: "wasm",
   theme: "dark",
 });
 
