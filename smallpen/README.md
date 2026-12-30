@@ -128,7 +128,11 @@ launch from Privacy & Security.
 Electron supplies Chromium and Node. A shared utility process hosts SmallPen
 services on ephemeral loopback ports. The window code restricts navigation
 and permissions. Only required application modules enter `app.asar`; frontend
-assets stay outside it. Build tools never enter the application payload.
+assets stay outside it. Desktop and Web serve the editor WASM URL from the
+local renderer package. The standalone CLI keeps its own kernel. The desktop
+service streams binary assets over loopback without compression. Font previews
+load when the picker opens. Release jobs report archive and unpacked sizes in
+the job summary and reject duplicate frontend kernels or upstream tour images.
 See [the runtime notes](docs/electron-runtime.md) for official sources and the
 measurement plan. No measured memory, CPU or startup improvement is claimed.
 
@@ -196,6 +200,15 @@ To bump a release, run `node smallpen/scripts/release.mjs prepare VERSION CHANNE
 from the repository root, review and commit the manifest and lock changes,
 then run CI on that commit. CI never chooses a new version. Use a new version
 when publishing changed package contents; npm versions cannot be overwritten.
+
+Run `npm run test:desktop -- /path/to/SmallPen.app --benchmark` in
+`smallpen/` with a release build. The benchmark rejects unversioned
+development bundles and opens Home and a copied fixture five times each
+with fresh profiles. Test windows stay hidden and cannot take focus.
+The report includes renderer working set, peak,
+cumulative CPU time and time to the first visible UI marker. It verifies
+zero editor worker requests on Home and one in the workspace. CI runs
+this on Windows. The Linux macOS cross-build verifies the archive only.
 
 The workflow validates committed versions before building the shared frontend
 once. Test runs the data/rendering regressions and one CLI workflow. CLI and

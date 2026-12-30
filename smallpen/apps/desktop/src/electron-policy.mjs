@@ -12,6 +12,26 @@ export const windowPreferences = Object.freeze({
   backgroundThrottling: true,
 });
 
+export function createDesktopWindow(BrowserWindow, smoke) {
+  const window = new BrowserWindow({
+    title: "SmallPen",
+    width: 1440,
+    height: 960,
+    minWidth: 800,
+    minHeight: 600,
+    show: false,
+    backgroundColor: "#18191b",
+    focusable: !smoke,
+    skipTaskbar: smoke,
+    // Hidden tests still need animation frames for workspace initialization.
+    webPreferences: smoke
+      ? { ...windowPreferences, backgroundThrottling: false }
+      : windowPreferences,
+  });
+  if (!smoke) window.once("ready-to-show", () => window.show());
+  return window;
+}
+
 export function navigationAllowed(raw, origin) {
   try {
     const url = new URL(raw);

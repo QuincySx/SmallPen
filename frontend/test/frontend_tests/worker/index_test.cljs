@@ -158,3 +158,24 @@
     (let [before (get-in @idx/state [:pages-index page-id])]
       (update-index page-id [{:type :unknown-change :id shape-id :page-id page-id}])
       (t/is (= before (get-in @idx/state [:pages-index page-id]))))))
+
+(t/deftest staged-index-is-atomic-and-cancelable
+  (let [page    (make-page "Staged")
+        id      (:id page)
+        token   (uuid/next)
+        stage   (fn [objects]
+                  (impl/handler {:cmd :index/stage :page-id id :token token :objects objects}))
+        publish #(impl/handler {:cmd :index/initialize :page (select-keys page [:id :guides])
+                                :token token :object-count (count (:objects page))})]
+    (stage (select-keys (:objects page) [uuid/zero]))
+    (t/is (empty? (:pages-index @idx/state)))
+    (t/is (thrown? js/Error (publish)))
+    (impl/handler {:cmd :index/finalize :page-id id})
+    (t/is (nil? (get @idx/state [::idx/staging id])))
+    (doseq [[key shape] (:objects page)]
+      (stage {key shape}))
+    (publish)
+    (let [actual (:pages-index @idx/state)]
+      (initialize page)
+      (t/is (= actual (:pages-index @idx/state))))
+    (t/is (= {:pages #{id} :selection #{id} :snap #{id}} (indexed-ids @idx/state)))))

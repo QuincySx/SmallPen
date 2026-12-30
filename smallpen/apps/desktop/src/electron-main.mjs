@@ -14,7 +14,7 @@ import {
   desktopAction,
   navigationAllowed,
   packagePathArguments,
-  windowPreferences,
+  createDesktopWindow,
   workspaceFileId,
 } from "./electron-policy.mjs";
 
@@ -33,6 +33,7 @@ const pendingPaths = [];
 let ready;
 let service;
 let serviceStopped = false;
+let workerRequests = 0;
 let quitting = false;
 let stoppingService = false;
 let choosing = false;
@@ -56,6 +57,7 @@ function trace(stage, detail = {}) {
 if (smoke) {
   if (!process.env.SMALLPEN_SMOKE_PROFILE || !process.env.SMALLPEN_SMOKE_REPORT)
     throw new Error("Smoke tests require a disposable profile and report path");
+  if (process.platform === "darwin") app.setActivationPolicy("accessory");
   app.setPath("userData", process.env.SMALLPEN_SMOKE_PROFILE);
   trace("entry-loaded");
 }
@@ -94,6 +96,12 @@ function closePackage(url) {
   void operation.catch(fail).finally(() => closing.delete(operation));
 }
 
+function revealWindow(window) {
+  if (smoke || !window) return;
+  window.show();
+  window.focus();
+}
+
 async function openPackage(rawPath, action = "open", home) {
   const path = resolve(rawPath);
   if (!path.toLowerCase().endsWith(".smallpen"))
@@ -106,8 +114,7 @@ async function openPackage(rawPath, action = "open", home) {
   if (opening.has(locator)) return opening.get(locator);
   for (const [window, binding] of windows) {
     if (binding?.locator === locator) {
-      window.show();
-      window.focus();
+      revealWindow(window);
       return window;
     }
   }
@@ -120,8 +127,7 @@ async function openPackage(rawPath, action = "open", home) {
     for (const [window, binding] of windows) {
       if (fileId && binding && workspaceFileId(binding.url) === fileId) {
         windows.set(window, { ...binding, locator });
-        window.show();
-        window.focus();
+        revealWindow(window);
         return window;
       }
     }
@@ -171,18 +177,12 @@ async function choose(action, window = BrowserWindow.getFocusedWindow()) {
 
 function openWindow(url, binding) {
   const origin = new URL(ready.url).origin;
-  const window = new BrowserWindow({
-    title: "SmallPen",
-    width: 1440,
-    height: 960,
-    minWidth: 800,
-    minHeight: 600,
-    show: false,
-    backgroundColor: "#18191b",
-    webPreferences: windowPreferences,
-  });
+  const window = createDesktopWindow(BrowserWindow, smoke);
   windows.set(window, binding);
-  window.once("ready-to-show", () => window.show());
+  if (smoke) {
+    window.on("show", () => fail(new Error("Test window became visible")));
+    window.on("focus", () => fail(new Error("Test window took focus")));
+  }
   trace("window-created");
   window.webContents.on("did-finish-load", () => trace("page-loaded"));
   window.webContents.on("will-navigate", (event) => {
@@ -253,11 +253,30 @@ async function smokeCheck(window, ui) {
     if (loaded) {
       trace("ui-ready", { ui });
       const startupMs = Math.round(performance.now() - started);
+      app.getAppMetrics();
       // Sample after load, with no permanent polling in production.
       await new Promise((resolveWait) => setTimeout(resolveWait, 3000));
+      // The editor can veto quit while a derived layout commit is pending.
+      // Wait for its normal guard to clear without overriding user protection.
+      const settleDeadline = Date.now() + 15000;
+      while (await window.webContents.executeJavaScript("Boolean(window.onbeforeunload)")) {
+        if (Date.now() >= settleDeadline)
+          throw new Error("Editor still has pending work after startup");
+        await new Promise((resolveWait) => setTimeout(resolveWait, 150));
+      }
+      const settledMs = Math.round(performance.now() - started);
+      trace("ui-settled", { ui });
       const metrics = app
         .getAppMetrics()
-        .map(({ type, cpu, memory }) => ({ type, cpu, memory }));
+        .map(({ pid, type, cpu, memory }) => ({
+          pid, type, cpu, memory, localService: pid === service.pid,
+        }));
+      const fontPreviewLoaded = await window.webContents.executeJavaScript(
+        'performance.getEntriesByType("resource").some(entry => entry.name.includes("/fonts/fonts-preview-sprite.svg"))',
+      );
+      const kernel = await fetch(new URL("/js/render-wasm.wasm", ready.url));
+      if (!kernel.ok || !WebAssembly.validate(await kernel.arrayBuffer()))
+        throw new Error("Desktop cannot load its shared rendering kernel");
       await writeFile(
         process.env.SMALLPEN_SMOKE_REPORT,
         JSON.stringify(
@@ -265,6 +284,9 @@ async function smokeCheck(window, ui) {
             status: "ready",
             ui,
             startupMs,
+            settledMs,
+            workerRequests,
+            fontPreviewLoaded,
             metrics,
             servicePid: service.pid,
             url: ready.url,
@@ -293,15 +315,14 @@ app.on("second-instance", (_event, argv, workingDirectory) => {
     for (const path of paths) void openPackage(path).catch(fail);
   } else {
     const window = [...windows.keys()][0] ?? (ready && openWindow(ready.url));
-    window?.show();
-    window?.focus();
+    revealWindow(window);
   }
 });
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin" || smoke) app.quit();
 });
 app.on("activate", () => {
-  if (ready && windows.size === 0) openWindow(ready.url);
+  if (!smoke && ready && windows.size === 0) openWindow(ready.url);
 });
 app.on("before-quit", () => {
   quitting = true;
@@ -376,6 +397,14 @@ app
     trace("service-ready");
     if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin))
       throw new Error("Local service returned a non-loopback URL");
+    if (smoke) {
+      session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+        const url = new URL(details.url);
+        if (url.origin === origin && url.pathname.endsWith("/worker/main.js"))
+          workerRequests++;
+        callback({});
+      });
+    }
     session.defaultSession.setPermissionCheckHandler(() => false);
     session.defaultSession.setPermissionRequestHandler(
       (_contents, _permission, callback) => callback(false),

@@ -239,12 +239,12 @@
   background-color: var(--color-background-primary);
   display: flex;
   gap: var(--sp-xs);
+}
 
-  svg {
-    inline-size: 2rem;
-    block-size: 2rem;
-    fill: var(--color-foreground-primary);
-  }
+.workspace-logo {
+  inline-size: $sz-32;
+  block-size: $sz-32;
+  fill: var(--color-foreground-primary);
 }
 
 .workspace .workspace-left .project-name,

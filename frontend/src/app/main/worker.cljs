@@ -28,42 +28,56 @@
                                              cf/version-tag)}})
     (set! instance worker)))
 
+(defn start
+  "Keep nil for hosts without a worker. Deferred workers can accept layout requests."
+  [defer?]
+  (when-not instance
+    (if defer?
+      (set! instance ::deferred)
+      (init!))))
+
+(defn- current-worker
+  []
+  (when (= ::deferred instance)
+    (init!))
+  instance)
+
 (defn ask!
   ([message]
-   (if instance
-     (uw/ask! instance message)
+   (if-let [worker (current-worker)]
+     (uw/ask! worker message)
      (rx/empty)))
   ([message transfer]
-   (if instance
-     (uw/ask! instance message transfer)
+   (if-let [worker (current-worker)]
+     (uw/ask! worker message transfer)
      (rx/empty))))
 
 (defn emit!
   ([message]
-   (if instance
-     (uw/emit! instance message)
+   (if-let [worker (current-worker)]
+     (uw/emit! worker message)
      (rx/empty)))
   ([message transfer]
-   (if instance
-     (uw/emit! instance message transfer)
+   (if-let [worker (current-worker)]
+     (uw/emit! worker message transfer)
      (rx/empty))))
 
 (defn ask-buffered!
   ([message]
-   (if instance
-     (uw/ask-buffered! instance message)
+   (if-let [worker (current-worker)]
+     (uw/ask-buffered! worker message)
      (rx/empty)))
   ([message transfer]
-   (if instance
-     (uw/ask-buffered! instance message transfer)
+   (if-let [worker (current-worker)]
+     (uw/ask-buffered! worker message transfer)
      (rx/empty))))
 
 (defn ask-many!
   ([message]
-   (if instance
-     (uw/ask-many! instance message)
+   (if-let [worker (current-worker)]
+     (uw/ask-many! worker message)
      (rx/empty)))
   ([message transfer]
-   (if instance
-     (uw/ask-many! instance message transfer)
+   (if-let [worker (current-worker)]
+     (uw/ask-many! worker message transfer)
      (rx/empty))))

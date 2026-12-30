@@ -25,8 +25,8 @@ function penpotInteraction(snapshot, presentation, interaction) {
   return projectPrototypeInteraction(snapshot, presentation, interaction);
 }
 
-function adaptLocatedInstances(nodes) {
-  const result = structuredClone(nodes);
+// Both projectors return fresh node trees owned by this response.
+function adaptLocatedInstances(result) {
   for (const node of Object.values(result)) {
     if (node.componentId && node.variantId) {
       // The Web projector accepts a full Asset Reference here. Keeping the
@@ -43,8 +43,7 @@ function adaptLocatedInstances(nodes) {
   return result;
 }
 
-function attachInteractions(snapshot, screen, presentation, nodes, errors) {
-  const result = structuredClone(nodes);
+function attachInteractions(snapshot, screen, presentation, result, errors) {
   const descriptor = { ...presentation, screenId: screen.id };
   for (const interaction of presentation.interactions ?? []) {
     try {
@@ -113,6 +112,15 @@ async function registerExpandedNodes(
   }
 }
 
+function applyEditorTokens(nodes, product, names, editorOnly) {
+  annotatePenpotAppliedTokens(nodes, product, names);
+  // The editor consumes the applied attribute names, not the storage references.
+  if (editorOnly) {
+    for (const node of Object.values(nodes)) delete node.tokenBindings;
+  }
+  return nodes;
+}
+
 // Expands every Component Set variant into the node trees the native
 // Components page draws, registering the derived descendants' runtime ids.
 async function expandComponentSets(product, entries, runtime, options) {
@@ -122,10 +130,11 @@ async function expandComponentSets(product, entries, runtime, options) {
   for (const entry of product.manifest.entries.components) {
     for (const set of entries[entry].componentSets ?? []) {
       for (const variant of set.variants) {
-        variant.nodes = annotatePenpotAppliedTokens(
+        variant.nodes = applyEditorTokens(
           adaptLocatedInstances(projectComponentVariant(product, variant, options)),
           product,
           options.names,
+          options.editorOnly,
         );
         const ids = runtime.componentNodes[set.id][variant.id];
         for (const nodeId of Object.keys(variant.nodes)) {
@@ -216,6 +225,42 @@ export function editorSnapshot(ctx, backend) {
   return { ...snapshot, entries: { ...snapshot.entries, "tokens.css": view } };
 }
 
+// The opt-in editor transport shares immutable attributes across repeated
+// component copies. Keep each stable id once alongside its runtime UUID.
+// Child offsets are local to a tree, never persisted in a package.
+function packEditorTrees(entries, runtime) {
+  const attributes = [];
+  const indexes = new Map();
+  const trees = [];
+  function pack(tree, path, kind, owner) {
+    const ids = runtime[kind][owner][tree.id];
+    const nodes = Object.values(tree.nodes);
+    const offsets = new Map(nodes.map(({ id }, i) => [id, i]));
+    const rows = nodes.map(({ id, children, ...props }) => {
+      const key = JSON.stringify(props);
+      if (!indexes.has(key)) {
+        indexes.set(key, attributes.length);
+        attributes.push(props);
+      }
+      const row = [id, ids[id], indexes.get(key)];
+      delete ids[id];
+      if (children !== undefined)
+        row.push(children?.map((child) => offsets.get(child) ?? child) ?? null);
+      return row;
+    });
+    delete tree.nodes;
+    trees.push([path, [kind, owner, tree.id], rows]);
+  }
+  for (const [entry, screen] of Object.entries(entries)) {
+    screen.presentations?.forEach((presentation, index) =>
+      pack(presentation, [entry, "presentations", index], "nodes", screen.id));
+    screen.componentSets?.forEach((set, i) =>
+      set.variants.forEach((variant, j) =>
+        pack(variant, [entry, "componentSets", i, "variants", j], "componentNodes", set.id)));
+  }
+  return { attributes, trees };
+}
+
 export async function createWebWorkspaceSnapshot(product, options = {}) {
   const entries = structuredClone(product.entries);
   const runtime = applySessionRuntimeIds(
@@ -229,8 +274,39 @@ export async function createWebWorkspaceSnapshot(product, options = {}) {
 
   await expandComponentSets(product, entries, runtime, { ...options, names });
 
+  // Keep the full source and runtime available for cross-canvas references.
+  // Only the response omits inactive screens. Unknown deep links fall back
+  // to the full document so the router can recover a valid selection.
+  const requested = new Set(options.pageIds);
+  const omitted = new Set();
+  if (options.editorOnly && requested.size &&
+      (runtime.canvases.some(({ pageId }) => requested.has(pageId)) ||
+       requested.has(runtime.componentsPage))) {
+    // Legacy located components have their main on a regular canvas.
+    // Keep that canvas available for copy synchronization and editing.
+    const mains = new Set(product.manifest.entries.components.map((entry) => entries[entry].screenId));
+    const screens = new Map(product.manifest.entries.screens.map((entry) => [entries[entry].id, entries[entry]]));
+    for (const canvas of runtime.canvases) {
+      if (requested.has(canvas.pageId) || !canvas.boards.length ||
+          canvas.boards.some(({ screenId }) => mains.has(screenId))) continue;
+      canvas.targets = canvas.boards.flatMap(({ screenId, presentationId }) => {
+        const board = screens.get(screenId).presentations.find(({ id }) => id === presentationId);
+        return (board.rootIds ?? [board.rootId]).flatMap((id) => {
+          const node = board.nodes[id];
+          if (!["FRAME", "INSTANCE", "COMPONENT"].includes(node?.type) || node["hide-in-viewer"]) return [];
+          return [{ id: runtime.nodes[screenId][presentationId][id], name: node.name }];
+        });
+      });
+      canvas.deferred = true;
+      for (const { screenId } of canvas.boards) omitted.add(screenId);
+    }
+  }
   for (const entry of product.manifest.entries.screens) {
     const screen = product.entries[entry];
+    if (omitted.has(screen.id)) {
+      delete entries[entry];
+      continue;
+    }
     const presentations = [];
     for (const presentation of screen.presentations) {
       try {
@@ -254,8 +330,8 @@ export async function createWebWorkspaceSnapshot(product, options = {}) {
           locatedNodes,
           errors,
         );
-        annotatePenpotAppliedTokens(nodes, product, names);
-        presentations.push({ ...structuredClone(presentation), nodes });
+        applyEditorTokens(nodes, product, names, options.editorOnly);
+        presentations.push(projected.presentation);
       } catch (error) {
         // A failed design projection is not an invitation to rewrite the
         // user's design. The request fails with precise context instead, so
@@ -268,10 +344,20 @@ export async function createWebWorkspaceSnapshot(product, options = {}) {
     entries[entry].presentations = presentations;
   }
 
+  // Only the commit compiler needs the reverse indexes. The default API
+  // still exposes them for callers that compile changes locally.
+  if (options.editorOnly) {
+    for (const id of omitted) delete runtime.nodes[id];
+    delete runtime.reverseNodes;
+    delete runtime.reverseComponentNodes;
+  }
   return {
     ...product,
     domain: product.domain,
     entries,
+    ...(options.editorOnly && options.compact && {
+      editorRows: packEditorTrees(entries, runtime),
+    }),
     projectionErrors: errors,
     runtime,
     tokenThemes: listTokenThemes(product),

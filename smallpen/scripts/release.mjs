@@ -533,6 +533,10 @@ export async function smokeWeb(dir, commit) {
     const { frontendJsPath } = await import("./copy-frontend.mjs");
     const workspace = new URL(`/${frontendJsPath(html)}/main-workspace.js`, ready.url);
     assert.equal((await fetch(workspace)).status, 200);
+    const kernel = await fetch(new URL("render-wasm.wasm", workspace));
+    assert.equal(kernel.status, 200);
+    assert.equal(kernel.headers.get("content-type"), "application/wasm");
+    assert.ok(WebAssembly.validate(await kernel.arrayBuffer()));
     assert.equal(
       (
         await fetch(new URL("/local/directories", ready.url), {

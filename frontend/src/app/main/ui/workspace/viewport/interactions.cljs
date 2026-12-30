@@ -18,13 +18,14 @@
    [app.main.render :as render]
    [app.main.smallpen :as smallpen]
    [app.main.smallpen.ui.outcomes :as outcomes]
-   [app.main.smallpen.ui.result-links :refer [link-ports* link-selection-controller* links-in-selrect result-links* return-lanes]]
+   [app.main.smallpen.ui.result-links :as links :refer [link-ports* link-selection-controller* links-in-selrect result-links* return-lanes]]
    [app.main.smallpen.ui.route-rows :as rr]
    [app.main.store :as st]
    [app.main.ui.context :as muc]
    [app.main.ui.shapes.embed :as embed]
    [app.main.ui.workspace.viewport.outline :refer [outline*]]
    [app.util.dom :as dom]
+   [app.util.i18n :as i18n]
    [cuerdas.core :as str]
    [okulary.core :as l]
    [rumext.v2 :as mf]))
@@ -289,10 +290,9 @@
                    :fill "var(--color-accent-tertiary)"}]]))))
 
 (mf/defc interactions*
-  [{:keys [current-transform objects zoom selected is-hover-disabled page-id]}]
-  (let [active-shapes (into []
-                            (comp (filter #(seq (:interactions %))))
-                            (vals objects))
+  [{:keys [current-transform objects zoom selected is-hover-disabled page-id vbox]}]
+  (let [active-shapes (mf/with-memo [objects]
+                        (filterv #(seq (:interactions %)) (vals objects)))
 
         selected-shapes (into []
                               (map (d/getf objects))
@@ -310,7 +310,12 @@
         selected-links       (when local? (mf/deref outcomes/selected-links))
         selected-link-shapes (into #{} (map :id) selected-links)
         bands                (mf/with-memo [local? objects] (when local? (rr/rows objects)))
-        lanes                (when local? (return-lanes objects active-shapes))
+        lanes                (mf/with-memo [local? objects active-shapes]
+                               (when local? (return-lanes objects active-shapes)))
+        locale               (mf/deref i18n/locale)
+        geometry             (mf/with-memo [objects zoom bands lanes locale]
+                               (links/geometry-lookup objects zoom bands lanes))
+        clip                 (mf/with-memo [vbox zoom] (links/viewport-box vbox zoom))
         focus-links?         (and local? (some #(and (= :navigate (:action-type %))
                                                      (get objects (:destination %)))
                                                (:interactions first-selected)))
@@ -335,7 +340,7 @@
                                                        (result-link? interaction))]
                                         [shape index interaction]))))
         preview-links        (when (and local? selrect)
-                               (links-in-selrect visible-link-entries objects zoom bands lanes selrect))
+                               (links-in-selrect visible-link-entries zoom geometry selrect))
 
         calc-level (fn [index interactions]
                      (->> (subvec interactions 0 index)
@@ -360,7 +365,7 @@
                 [:> result-links* {:key (dm/str "results-" (:id shape) "-" index)
                                    :shape shape :interaction interaction :objects objects
                                    :zoom zoom :selected selected :index index
-                                   :bands bands :level (get lanes [(:id shape) index])
+                                   :geometry (geometry (:id shape) index) :clip clip
                                    :preview-links preview-links}]
                 [:> interaction-path* {:key (dm/str "non-selected-" (:id shape) "-" index)
                                        :index index
@@ -393,7 +398,7 @@
                  (if (and local? (or (seq (:outcomes interaction)) (and dest-shape (= :navigate (:action-type interaction)))))
                    [:> result-links* {:shape shape :interaction interaction :objects objects
                                       :zoom zoom :selected selected :index index
-                                      :bands bands :level (get lanes [(:id shape) index])
+                                      :geometry (geometry (:id shape) index) :clip clip
                                       :preview-links preview-links}]
                    [:> interaction-path* {:index index
                                           :level level

@@ -329,11 +329,11 @@
                       :objects)
         frame-ids (ctt/get-root-frames-ids objects)
         xf        (comp
-                   (filter #(frame-has-text? objects %))
                    (keep
                     (fn [frame-id]
                       (let [object-id (thc/fmt-object-id file-id page-id frame-id "frame")]
-                        (when (unhealed-text-thumbnail? state object-id)
+                        (when (and (unhealed-text-thumbnail? state object-id)
+                                   (frame-has-text? objects frame-id))
                           [frame-id object-id])))))]
     (->> (rx/from (eduction xf frame-ids))
          (rx/map

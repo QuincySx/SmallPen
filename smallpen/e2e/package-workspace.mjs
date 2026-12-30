@@ -60,6 +60,14 @@ async function waitForRenderer(backgroundUrl, expected) {
   assert.fail(`Renderer preference was not updated to ${expected}`);
 }
 
+async function checkHeaderLogo(page, size) {
+  const logo = page.locator('header img[src="/smallpen/brand/smallpen-mark.png"]');
+  await logo.waitFor();
+  await logo.evaluate((image) => image.decode());
+  const { width, height } = await logo.boundingBox();
+  assert.deepEqual([width, height], [size, size]);
+}
+
 async function expandCanvas(page) {
   const canvasLayer = page
     .getByTestId("layer-row")
@@ -89,6 +97,10 @@ async function main() {
   const packagePath = join(parent, "roundtrip.smallpen");
   const screenPath = join(packagePath, "pages", "Round Trip.html");
   await cp(fixture, packagePath, { recursive: true });
+  const indexPath = join(packagePath, "index.html");
+  await writeFile(indexPath, (await readFile(indexPath, "utf8")).replace(
+    "</head>", '<meta name="smallpen:default-page" content="Round Trip"></head>',
+  ));
   const initial = await readFile(screenPath, "utf8");
   await writeFile(
     screenPath,
@@ -100,7 +112,7 @@ async function main() {
   await writeFile(
     join(packagePath, "pages", "Destination.html"),
     pageHtml(
-      '<body data-name="Destination" class="w-[800px] h-[600px] bg-[#0f766e]"><p data-name="Destination label" class="left-[80px] top-[80px] w-[360px] h-[40px] text-white text-[28px]">Destination screen</p></body>',
+      '<body data-canvas="Other" data-name="Destination" class="w-[800px] h-[600px] bg-[#0f766e]"><p data-name="Destination label" class="left-[80px] top-[80px] w-[360px] h-[40px] text-white text-[28px]">Destination screen</p></body>',
       { title: "Destination" },
     ),
   );
@@ -153,6 +165,14 @@ async function main() {
     await page.getByTestId("left-sidebar").waitFor();
     await page.getByTestId("right-sidebar").waitFor();
     await page.getByTestId("toolbar-options").waitFor();
+    const audit = page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        response.url().endsWith("/v1/refresh"),
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    assert.deepEqual(await (await audit).json(), { state: "ready" });
+    await checkHeaderLogo(page, 32);
     await page
       .getByText("SmallPen Round Trip", { exact: true })
       .first()
@@ -172,6 +192,7 @@ async function main() {
     await homePage
       .getByRole("heading", { exact: true, name: "SmallPen" })
       .waitFor();
+    await checkHeaderLogo(homePage, 64);
     await homePage.close();
 
     const missingPage = await browser.newPage();
@@ -194,22 +215,16 @@ async function main() {
     await page.getByRole("button", { name: "Add interaction" }).click();
     const panel = page.getByTestId("right-sidebar");
     await panel.getByPlaceholder("Destination").click();
-    await page.getByText("Pages / Destination", { exact: true }).click();
+    await page.getByText("Other / Destination", { exact: true }).click();
     await panel.getByRole("button", { name: "Save", exact: true }).click();
     await waitForPage(screenPath, /data-click="Destination"/);
     await waitForPage(screenPath, /data-flow="Flow 1"/);
 
     // Exercise Penpot's unchanged page-level Prototype UI: with no selected
     // shape it lists every Flow start and previews from the Flow's play button.
-    const viewport = page.getByTestId("viewport");
-    const viewportBounds = await viewport.boundingBox();
-    assert.ok(viewportBounds, "Workspace viewport must have layout bounds");
-    await viewport.click({
-      position: {
-        x: viewportBounds.width / 2,
-        y: Math.max(5, viewportBounds.height - 5),
-      },
-    });
+    // Canvas size varies with the number of loaded boards. Clear the
+    // selection without assuming that a viewport coordinate is empty.
+    await page.keyboard.press("Escape");
     try {
       await page
         .getByText("Flow starts", { exact: true })
@@ -280,6 +295,20 @@ async function main() {
       path: "/tmp/smallpen-penpot-viewer-destination.png",
     });
     await viewer.close();
+
+    // The link was edited and previewed before its target canvas was loaded.
+    await page.getByRole("tab", { name: "Layers" }).click();
+    const names = page.getByTestId("page-name");
+    const request = page.waitForRequest((r) => {
+      const query = new URL(r.url()).searchParams;
+      return query.get("view") === "editor" &&
+        query.get("page-id") === workspaceSnapshot.runtime.pages[destination.id][target.id];
+    });
+    await names.filter({ hasText: /^Other$/ }).click();
+    await request;
+    await page.getByTestId("layer-row").filter({ hasText: "Destination" }).first().waitFor();
+    await names.filter({ hasText: /^Pages$/ }).click();
+    await expandCanvas(page);
 
     await page.getByRole("tab", { name: "Tokens" }).click();
     await page.getByTestId("smallpen-token-matrix").waitFor();

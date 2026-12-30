@@ -61,22 +61,43 @@
             acc
             ids)))
 
-;; Single-task operations are wrapped as batches before reaching the reducer.
+(def ^:private empty-pending {:shapes {} :worker-ids #{}})
+
+;; The persistence gate checks worker activity on every text measurement.
+;; Index only affected ids, keeping overlapping tasks on a shape until the
+;; last one finishes.
+(defn- update-workers
+  [worker-ids shapes {:keys [kind ids]}]
+  (if (= kind :layout-worker)
+    (reduce (fn [workers id]
+              (if (get-in shapes [id :layout-worker])
+                (conj workers id)
+                (disj workers id)))
+            worker-ids
+            ids)
+    worker-ids))
+
 (defn- reducer
-  [acc {:keys [op tasks ids]}]
+  [{:keys [shapes worker-ids] :as acc} {:keys [op tasks ids]}]
   (case op
-    :add    (reduce add-task acc tasks)
-    :remove (reduce remove-task acc tasks)
-    :cancel (apply dissoc acc ids)
-    :reset  {}
+    (:add :remove)
+    (let [shapes (reduce (if (= op :add) add-task remove-task) shapes tasks)]
+      {:shapes shapes
+       :worker-ids (reduce #(update-workers %1 shapes %2) worker-ids tasks)})
+
+    :cancel
+    {:shapes (reduce dissoc shapes ids)
+     :worker-ids (reduce disj worker-ids ids)}
+
+    :reset empty-pending
     acc))
 
 ;; Holds pending tasks and replays them to new waiters.
 ;; Reloads rebuild the scan with the latest reducer.
-(def ^:private pending-shapes (rx/behavior-subject {}))
+(def ^:private pending-shapes (rx/behavior-subject empty-pending))
 
 ;; Snapshot for synchronous readers (persistence flush gate, unload guard).
-(defonce ^:private pending* (atom {}))
+(defonce ^:private pending* (atom empty-pending))
 
 (defonce ^:private pending-subscription (atom nil))
 
@@ -87,10 +108,10 @@
   (rx/push! reflow-input {:op :reset})
   (when-let [subscription @pending-subscription]
     (rx/dispose! subscription))
-  (reset! pending* {})
+  (reset! pending* empty-pending)
   (reset! pending-subscription
           (rx/sub! (->> reflow-input
-                        (rx/scan reducer {})
+                        (rx/scan reducer empty-pending)
                         (rx/tap #(reset! pending* %)))
                    pending-shapes))
   (rx/push! reflow-input {:op :reset}))
@@ -251,22 +272,23 @@
                 (fn [pending] (not-any? #(contains? pending %) ids))
                 empty?)]
     (->> pending-shapes
+         (rx/map :shapes)
          (rx/filter done?)
          (rx/take 1))))
 
-(defn- pending-has-kind?
-  [pending kind]
-  (boolean (some (fn [[_ kinds]] (contains? kinds kind)) pending)))
+(defn- workers-pending?
+  [pending]
+  (boolean (seq (:worker-ids pending))))
 
 (defn layout-worker-pending?
   "True when any `:layout-worker` task is open (other-page WASM layout)."
   []
-  (pending-has-kind? @pending* :layout-worker))
+  (workers-pending? @pending*))
 
 (defn layout-worker-pending-s
   "Emits whether any `:layout-worker` task is pending; replays the current
   value."
   []
   (->> pending-shapes
-       (rx/map #(pending-has-kind? % :layout-worker))
+       (rx/map workers-pending?)
        (rx/pipe (rxo/distinct-contiguous))))

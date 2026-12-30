@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { EventEmitter } from "node:events";
 import {
+  createDesktopWindow,
   navigationAllowed,
   desktopAction,
   windowPreferences,
@@ -52,4 +54,29 @@ test("web renderer has sandboxing but no Node, preload, or webview bridge", () =
   assert.equal(windowPreferences.webSecurity, true);
   assert.equal(windowPreferences.backgroundThrottling, true);
   assert.equal(windowPreferences.preload, undefined);
+});
+
+test("smoke windows stay hidden and cannot take focus when ready", () => {
+  class FakeWindow extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.shown = options.show;
+    }
+    show() {
+      this.shown = true;
+    }
+  }
+  const hidden = createDesktopWindow(FakeWindow, true);
+  hidden.emit("ready-to-show");
+  assert.equal(hidden.shown, false);
+  assert.equal(hidden.options.focusable, false);
+  assert.equal(hidden.options.skipTaskbar, true);
+  assert.equal(hidden.options.webPreferences.backgroundThrottling, false);
+  const interactive = createDesktopWindow(FakeWindow, false);
+  assert.equal(interactive.shown, false);
+  interactive.emit("ready-to-show");
+  assert.equal(interactive.shown, true);
+  assert.equal(interactive.options.focusable, true);
+  assert.equal(interactive.options.webPreferences, windowPreferences);
 });

@@ -437,8 +437,12 @@
           (tm/dispose! task)
           (run! events/unlistenByKey keys))))
 
-    ;; Materialize the preview sprite into the DOM only while the picker is open
-    ;; (markup is prefetched on workspace load), removing it on close so its
+    ;; SmallPen skips workspace prefetch. Other hosts reuse their warm cache.
+    (mf/with-effect []
+      (fonts/prefetch-preview-sprite!))
+
+    ;; Materialize the preview sprite into the DOM only while the picker is
+    ;; open, removing it on close so its
     ;; ~2000 nodes aren't kept around idle. The attachment is deferred so the
     ;; dropdown can paint first with plain names, then the sprite swaps in on the
     ;; next tick.

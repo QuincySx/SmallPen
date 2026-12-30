@@ -38,7 +38,9 @@ function runCommand(command, commandArgs) {
 }
 
 async function main() {
-  const { platform, arch, signer, rcodesign } = resolveBuildTarget(args);
+  const { platform, arch, signer, rcodesign, icon } = resolveBuildTarget(args);
+  // Packager silently falls back to Electron's icon if this file is missing.
+  await access(icon);
   const { packager } =
     await import("../tools/node_modules/@electron/packager/dist/index.js");
   const { flipFuses, FuseVersion, FuseV1Options } =
@@ -96,6 +98,7 @@ async function main() {
     dir: appRoot,
     out: join(staging, "built"),
     name: "SmallPen",
+    icon,
     platform,
     arch,
     electronVersion,

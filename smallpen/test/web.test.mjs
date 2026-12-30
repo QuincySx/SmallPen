@@ -3,6 +3,7 @@ import {
   cp,
   mkdir,
   mkdtemp,
+  readFile,
   rm,
   symlink,
   writeFile,
@@ -11,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { PNG } from "pngjs";
 
 import { serveLocalPackage } from "@smallpen/background";
 import { servePenpotFrontend } from "@smallpen/web";
@@ -121,6 +123,94 @@ test("Web serves Penpot frontend assets and opens the SmallPen local Home route"
   assert.equal(config.status, 200);
   assert.match(await config.text(), /penpotPublicURI/);
   assert.equal((await fetch(`${web.origin}/app.js`)).status, 404);
+});
+
+test("Web replaces upstream icons without changing the shared frontend", async (context) => {
+  const parent = await mkdtemp(join(tmpdir(), "smallpen-web-icons-"));
+  const frontendRoot = await createPenpotFrontend(parent);
+  const index = join(frontendRoot, "index.html");
+  const html = `<!doctype html><html><head>
+    <link rel="stylesheet" href="css/main.css">
+    <link rel="icon" href="images/favicon-local.svg?version=1">
+    <link href="images/favicon.png?version=1" rel="icon">
+    <link rel="apple-touch-icon" href="images/old.png">
+    </head><body></body></html>`;
+  await writeFile(index, html);
+  await writeFile(join(frontendRoot, "render.html"), html);
+  const background = await serveLocalPackage({ port: 0 });
+  const web = await servePenpotFrontend({
+    backendUrl: background.url,
+    frontendRoot,
+    port: 0,
+  });
+  context.after(async () => {
+    await web.close();
+    await background.close();
+    await rm(parent, { force: true, recursive: true });
+  });
+
+  for (const path of ["/", "/index.html?screen=workspace", "/render.html"]) {
+    const page = await fetch(web.origin + path).then((res) => res.text());
+    const head = page.match(/<head>([\s\S]*?)<\/head>/i)[1];
+    assert.doesNotMatch(head, /images\/(favicon|old)/);
+    assert.doesNotMatch(head, /smallpen-mark\.png/);
+    assert.match(head, /css\/main\.css/);
+    assert.match(
+      head,
+      /rel="icon"[^>]*href="\/smallpen\/brand\/smallpen-32\.png"/,
+    );
+    assert.match(
+      head,
+      /rel="apple-touch-icon"[^>]*href="\/smallpen\/brand\/smallpen-180\.png"/,
+    );
+  }
+  assert.equal(await readFile(index, "utf8"), html);
+
+  const mark = await fetch(web.origin + "/smallpen/brand/smallpen-mark.png");
+  assert.equal(mark.status, 200);
+  assert.equal(mark.headers.get("content-type"), "image/png");
+  const markBytes = Buffer.from(await mark.arrayBuffer());
+  const { data, width, height } = PNG.sync.read(markBytes);
+  assert.deepEqual([width, height], [192, 192]);
+  const alphaAt = (x, y) => data[(y * width + x) * 4 + 3];
+  assert.ok(alphaAt(96, 96) >= 250, "The body is visible");
+  // These points sit inside the app icon's tile, outside the octopus.
+  assert.equal(alphaAt(48, 48), 0);
+  assert.equal(alphaAt(144, 48), 0);
+  assert.equal(alphaAt(32, 132), 0);
+  assert.equal(alphaAt(158, 132), 0);
+
+  for (const size of [32, 180, 192, 512]) {
+    const path = `/smallpen/brand/smallpen-${size}.png`;
+    const response = await fetch(web.origin + path);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "image/png");
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const bytes = Buffer.from(await response.arrayBuffer());
+    assert.equal(bytes.readUInt32BE(16), size);
+    assert.equal(bytes.readUInt32BE(20), size);
+    if (size === 192) {
+      const icon = PNG.sync.read(bytes);
+      assert.ok(
+        icon.data[(48 * size + 48) * 4 + 3] >= 250,
+        "The favicon keeps its tile",
+      );
+    }
+  }
+  const favicon = await fetch(web.origin + "/favicon.ico");
+  assert.equal(favicon.headers.get("content-type"), "image/x-icon");
+  const ico = Buffer.from(await favicon.arrayBuffer());
+  assert.deepEqual(ico.subarray(0, 4), Buffer.from([0, 0, 1, 0]));
+  const touch = await fetch(web.origin + "/apple-touch-icon.png", {
+    method: "HEAD",
+  });
+  assert.equal(touch.status, 200);
+  assert.equal(touch.headers.get("content-type"), "image/png");
+  assert.equal((await touch.arrayBuffer()).byteLength, 0);
+  assert.equal(
+    (await fetch(web.origin + "/smallpen/brand/package.json")).status,
+    404,
+  );
 });
 
 test("Web proxies Penpot Google Font CSS and files through fixed upstreams", async (context) => {

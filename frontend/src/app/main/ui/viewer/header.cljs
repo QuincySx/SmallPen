@@ -14,12 +14,12 @@
    [app.main.data.viewer.shortcuts :as sc]
    [app.main.refs :as refs]
    [app.main.router :as rt]
+   [app.main.smallpen.ui.brand :as brand]
    [app.main.store :as st]
    [app.main.ui.components.dropdown :refer [dropdown]]
    [app.main.ui.ds.buttons.button :refer [button*]]
    [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
    [app.main.ui.ds.foundations.assets.icon :as i :refer [icon*]]
-   [app.main.ui.ds.foundations.assets.raw-svg :as raw-svg :refer [raw-svg*]]
    [app.main.ui.exports.assets :refer [progress-widget]]
    [app.main.ui.formats :as fmt]
    [app.main.ui.viewer.comments :refer [comments-menu]]
@@ -371,8 +371,7 @@
            :data-testid "penpot-logo-link"
            :style {:cursor (when-not in-team? "auto")
                    :pointer-events (when-not in-team? "none")}}
-       [:> raw-svg* {:id raw-svg/penpot-logo-icon
-                     :class (stl/css :logo-icon)}]]
+       [:> brand/logo* {:class (stl/css :logo-icon)}]]
 
       [:& header-sitemap {:project project
                           :file file

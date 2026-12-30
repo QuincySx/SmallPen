@@ -206,7 +206,7 @@
                               :layout layout
                               :scroll-store scroll-store*}]
 
-          :else
+      :else
       [:> workspace-loader*])))
 
 (mf/defc workspace*
@@ -245,7 +245,8 @@
                 (dpl/update-plugins-permissions-peek)))
 
     (mf/with-effect []
-      (fonts/prefetch-preview-sprite!))
+      (when-not (smallpen/enabled?)
+        (fonts/prefetch-preview-sprite!)))
 
     ;; Setting the layout preset by its name
     (mf/with-effect [layout-name]

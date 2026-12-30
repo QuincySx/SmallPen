@@ -143,6 +143,22 @@ function pngPixel(render, x, y) {
   return [...pixels.subarray(offset, offset + 4)];
 }
 
+test("editor projections keep applied tokens across theme changes without exposing storage bindings", async () => {
+  const light = await layoutPackage();
+  const dark = selectTokenThemes({ product: light }, ["Theme/Dark"]).product;
+  for (const snapshot of [light, dark, light]) {
+    const effective = projectEffectiveSnapshot(snapshot);
+    const before = structuredClone(canonicalRow(effective));
+    const compact = await createWebWorkspaceSnapshot(effective, { editorOnly: true });
+    const full = await createWebWorkspaceSnapshot(effective);
+    const { tokenBindings, ...rendered } = canonicalRow(full);
+    assert.ok(tokenBindings);
+    assert.ok(rendered.penpotAppliedTokens);
+    assert.deepEqual(canonicalRow(compact), rendered);
+    assert.deepEqual(canonicalRow(effective), before);
+  }
+});
+
 test("spacing bindings drive screen padding, gaps and pixels in each theme", async () => {
   const light = await layoutPackage();
   const before = structuredClone(canonicalRow(light));

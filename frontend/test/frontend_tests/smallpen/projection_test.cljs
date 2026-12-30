@@ -13,6 +13,7 @@
    [app.common.types.shape.shadow :as ctss]
    [app.common.types.tokens-lib :as ctob]
    [app.common.uuid :as uuid]
+   [app.main.smallpen.backend :as backend]
    [app.main.smallpen.projection :as projection]
    [app.main.smallpen.projection.components :as sp-components]
    [app.main.smallpen.projection.components-page :as sp-components-page]
@@ -21,6 +22,7 @@
    [app.main.smallpen.projection.tokens :as sp-tokens]
    [app.main.smallpen.session :as session]
    [app.main.smallpen.token-state :as spts]
+   [beicon.v2.core :as rx]
    [cljs.test :as t]))
 
 (def cos30 (/ (js/Math.sqrt 3) 2))
@@ -80,96 +82,96 @@
   {:formatCapabilities
    {:webProjection
     {:appliedTokenAttributes ["column-gap"
-                               "fill"
-                               "font-family"
-                               "font-size"
-                               "font-weight"
-                               "height"
-                               "layout-item-max-h"
-                               "layout-item-max-w"
-                               "layout-item-min-h"
-                               "layout-item-min-w"
-                               "letter-spacing"
-                               "line-height"
-                               "m1"
-                               "m2"
-                               "m3"
-                               "m4"
-                               "opacity"
-                               "p1"
-                               "p2"
-                               "p3"
-                               "p4"
-                               "r1"
-                               "r2"
-                               "r3"
-                               "r4"
-                               "rotation"
-                               "row-gap"
-                               "shadow"
-                               "stroke-color"
-                               "stroke-width"
-                               "text-case"
-                               "text-decoration"
-                               "typography"
-                               "width"]
-      :componentModel "located-main-instance"
-      :cornerRadiusForms ["uniform" "per-corner"]
-      :entryKinds ["assets" "components" "screens" "tokens"]
-      :fillTypes ["image" "linear-gradient" "radial-gradient" "solid"]
-      :localAssetTypes ["color" "font" "media" "typography"]
-      :nodeFields ["appliedTokens"
-                   "children"
-                   "componentId"
-                   "cornerRadius"
-                   "fills"
-                   "flipX"
-                   "flipY"
-                   "growType"
-                   "height"
-                   "id"
-                   "mediaRef"
-                   "name"
-                   "opacity"
-                   "rotation"
-                   "sourceNodeId"
-                   "strokes"
-                   "text"
-                   "textBlocks"
-                   "textStyle"
-                   "touched"
-                   "type"
-                   "visible"
-                   "width"
-                   "x"
-                   "y"]
-      :nodeTypes ["COMPONENT" "FRAME" "IMAGE" "INSTANCE" "RECTANGLE" "TEXT"]
-      :presentationRootForms ["legacy-single" "forest"]
-      :textModel "blocks-runs"
-      :strokeTypes ["image" "linear-gradient" "radial-gradient" "solid"]
-      :supportedFontTypes ["font/otf" "font/ttf" "font/woff" "font/woff2"]
-      :supportedMediaTypes ["image/gif"
-                            "image/jpeg"
-                            "image/png"
-                            "image/svg+xml"
-                            "image/webp"]
-      :assetLibraryEntries "zero-or-one"
-      :tokenLibraryEntries "zero-or-one"
-      :touchedGroups ["blur-group"
-                      "constraints-group"
-                      "content-group"
-                      "fill-group"
-                      "geometry-group"
-                      "layer-effects-group"
-                      "mask-group"
-                      "modifiable-group"
-                      "name-group"
-                      "radius-group"
-                      "shadow-group"
-                      "stroke-group"
-                      "text-display-group"
-                      "text-font-group"
-                      "visibility-group"]}}
+                              "fill"
+                              "font-family"
+                              "font-size"
+                              "font-weight"
+                              "height"
+                              "layout-item-max-h"
+                              "layout-item-max-w"
+                              "layout-item-min-h"
+                              "layout-item-min-w"
+                              "letter-spacing"
+                              "line-height"
+                              "m1"
+                              "m2"
+                              "m3"
+                              "m4"
+                              "opacity"
+                              "p1"
+                              "p2"
+                              "p3"
+                              "p4"
+                              "r1"
+                              "r2"
+                              "r3"
+                              "r4"
+                              "rotation"
+                              "row-gap"
+                              "shadow"
+                              "stroke-color"
+                              "stroke-width"
+                              "text-case"
+                              "text-decoration"
+                              "typography"
+                              "width"]
+     :componentModel "located-main-instance"
+     :cornerRadiusForms ["uniform" "per-corner"]
+     :entryKinds ["assets" "components" "screens" "tokens"]
+     :fillTypes ["image" "linear-gradient" "radial-gradient" "solid"]
+     :localAssetTypes ["color" "font" "media" "typography"]
+     :nodeFields ["appliedTokens"
+                  "children"
+                  "componentId"
+                  "cornerRadius"
+                  "fills"
+                  "flipX"
+                  "flipY"
+                  "growType"
+                  "height"
+                  "id"
+                  "mediaRef"
+                  "name"
+                  "opacity"
+                  "rotation"
+                  "sourceNodeId"
+                  "strokes"
+                  "text"
+                  "textBlocks"
+                  "textStyle"
+                  "touched"
+                  "type"
+                  "visible"
+                  "width"
+                  "x"
+                  "y"]
+     :nodeTypes ["COMPONENT" "FRAME" "IMAGE" "INSTANCE" "RECTANGLE" "TEXT"]
+     :presentationRootForms ["legacy-single" "forest"]
+     :textModel "blocks-runs"
+     :strokeTypes ["image" "linear-gradient" "radial-gradient" "solid"]
+     :supportedFontTypes ["font/otf" "font/ttf" "font/woff" "font/woff2"]
+     :supportedMediaTypes ["image/gif"
+                           "image/jpeg"
+                           "image/png"
+                           "image/svg+xml"
+                           "image/webp"]
+     :assetLibraryEntries "zero-or-one"
+     :tokenLibraryEntries "zero-or-one"
+     :touchedGroups ["blur-group"
+                     "constraints-group"
+                     "content-group"
+                     "fill-group"
+                     "geometry-group"
+                     "layer-effects-group"
+                     "mask-group"
+                     "modifiable-group"
+                     "name-group"
+                     "radius-group"
+                     "shadow-group"
+                     "stroke-group"
+                     "text-display-group"
+                     "text-font-group"
+                     "visibility-group"]}}
    :entries
    {"screens/roundtrip.json"
     {:basePresentationId "pres_desktop"
@@ -2164,3 +2166,45 @@
             y (if container (:y container) (:offset-y (first placements)))]
         (t/is (= (#'sp-components-page/component-set-block component-id component-set x y)
                  block))))))
+
+(t/deftest deferred-canvas-retains-identity-and-loads-the-same-shapes
+  (let [options  {:file-id file-id :project-id project-id}
+        partial  (-> snapshot
+                     (assoc-in [:runtime :canvases 0 :deferred] true)
+                     (assoc :entries {}))
+        path     [:file :data :pages-index page-id]
+        stub     (get-in (projection/project-snapshot partial options) path)
+        expected (get-in (projection/project-snapshot snapshot options) path)]
+    (t/is (:smallpen/deferred stub))
+    (t/is (= (:name expected) (:name stub)))
+    (t/is (= page-id (:id stub)))
+    (t/async done
+      (rx/sub!
+       (rx/concat
+        (projection/project-pages-progressively partial #{(str page-id)})
+        (projection/project-pages-progressively snapshot #{(str page-id)}))
+       (let [calls (atom 0)]
+         (fn [pages]
+           (if (= 1 (swap! calls inc))
+             (t/is (empty? pages))
+             (do
+               (t/is (= expected (get pages page-id)))
+               (t/is (identical? (get pages page-id)
+                                 (get-in (projection/project-snapshot snapshot (assoc options :prepared-pages pages)) path)))
+               (done)))))
+       (fn [cause] (t/is false (str cause)) (done))))))
+
+(t/deftest unpack-editor-rows-keeps-child-order-and-runtime-identities
+  (let [packed {:runtime {:nodes {:screen {:board {}}}}
+                :entries {:pages [{:id "board"}]}
+                :editorRows
+                {:attributes [{:type "FRAME"} {:type "TEXT"}]
+                 :trees [[["pages" 0] ["nodes" "screen" "board"]
+                          [["root" "a" 0 [2 1]] ["first" "b" 1 []] ["last" "c" 1]]]]}}
+        result (backend/unpack-editor-rows packed)
+        nodes  (get-in result [:entries :pages 0 :nodes])]
+    (t/is (= {:root "a" :first "b" :last "c"} (get-in result [:runtime :nodes :screen :board])))
+    (t/is (= ["last" "first"] (:children (:root nodes))))
+    (t/is (= {:id "first" :type "TEXT" :children []} (:first nodes)))
+    (t/is (= {:id "last" :type "TEXT"} (:last nodes)))
+    (t/is (= result (backend/unpack-editor-rows result)))))

@@ -141,19 +141,29 @@
                    :selrect {:x 400 :y 0 :width 100 :height 100 :x1 400 :y1 0 :x2 500 :y2 100}}
           offline {:id :offline :type :frame :name "Offline"
                    :selrect {:x 600 :y 0 :width 100 :height 100 :x1 600 :y1 0 :x2 700 :y2 100}}
-          objects {:src src :home home :wrong wrong :offline offline}
+          objects {:src (assoc src :interactions [interaction]) :home home :wrong wrong :offline offline}
+          lookup  (result-links/geometry-lookup objects 1 [] {})
           entries [[src 0 interaction]]
-          geom    (result-links/link-geometries src interaction 0 objects 1 0 [])
+          geom    (lookup :src 0)
           lanes   (map :lane (:items geom))
           min-y   (- (apply min lanes) 12)
           max-y   (+ (apply max lanes) 12)]
+      (t/is (identical? geom (lookup :src 0)))
       (t/is (= #{{:id :src :index 0 :slot 0}
                  {:id :src :index 0 :slot 1}
                  {:id :src :index 0 :slot 2}}
                (result-links/links-in-selrect
-                entries objects 1 [] {} {:x1 180 :y1 max-y :x2 120 :y2 min-y}))
+                entries 1 lookup {:x1 180 :y1 max-y :x2 120 :y2 min-y}))
             "marquee box in any drag direction selects every intersected branch")
       (t/is (empty?
              (result-links/links-in-selrect
-              entries objects 1 [] {} {:x1 -50 :y1 -50 :x2 -10 :y2 -10}))
+              entries 1 lookup {:x1 -50 :y1 -50 :x2 -10 :y2 -10}))
             "marquee box away from links selects nothing"))))
+
+(t/deftest links-crossing-the-viewport-stay-visible
+  (let [clip  (result-links/viewport-box {:x 50 :y 20 :width 80 :height 50} 2)
+        cross {:points [[0 100] [400 100]]}
+        label {:points [[0 0] [0 400]] :pill {:x1 110 :x2 130 :y1 55 :y2 77}}
+        away  {:points [[0 0] [0 400] [400 400]]}]
+    (t/is (= [cross label] (result-links/visible-items [cross label away] clip)))
+    (t/is (= [away] (result-links/visible-items [away] nil)))))

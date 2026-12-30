@@ -86,6 +86,34 @@
       (finally
         (set! main-worker/instance old-instance)))))
 
+(t/deftest lazy-worker-configures-once-before-the-first-message
+  (doseq [send [main-worker/ask! main-worker/emit! main-worker/ask-buffered! main-worker/ask-many!]]
+    (let [events (atom [])
+          record (fn
+                   ([worker message] (swap! events conj [worker (:cmd message) nil]))
+                   ([worker message transfer] (swap! events conj [worker (:cmd message) transfer])))]
+      (with-redefs [main-worker/instance nil
+                    uw/init (fn [_ _] (swap! events conj :created) :worker)
+                    uw/ask! record
+                    uw/emit! record
+                    uw/ask-buffered! record
+                    uw/ask-many! record]
+        (main-worker/start true)
+        (t/is (empty? @events))
+        (t/is (some? main-worker/instance))
+        (send {:cmd :first} :transfer)
+        (send {:cmd :next})
+        (t/is (= [:created [:worker :configure nil]
+                  [:worker :first :transfer] [:worker :next nil]]
+                 @events))))))
+
+(t/deftest eager-worker-starts-before-any-message
+  (with-redefs [main-worker/instance nil
+                uw/init (fn [_ _] :worker)
+                uw/ask! (fn ([_ _] nil) ([_ _ _] nil))]
+    (main-worker/start false)
+    (t/is (= :worker main-worker/instance))))
+
 (t/deftest public-uri-uses-only-a-configured-alternate-origin
   (let [base    "https://primary.example:8443/penpot"
         origins " https://other.example,\n HTTPS://Alias.Example:443 https://alias.example:9443 "

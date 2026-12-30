@@ -42,7 +42,12 @@
 
             childs-ref (mf/with-memo [shape-id]
                          (refs/children-objects shape-id))
-            childs     (mf/deref childs-ref)]
+            childs     (mf/deref childs-ref)
+            visible    (mf/use-ctx ctx/visible-frame-layers)
+            childs     (mf/with-memo [childs visible]
+                         (if visible
+                           (filterv #(contains? visible (:id %)) childs)
+                           childs))]
 
         [:& shape-container {:shape shape :ref ref}
          [:& frame-shape {:shape shape :childs childs}]

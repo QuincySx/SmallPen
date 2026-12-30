@@ -518,6 +518,28 @@
                                blocks))))
                sections))))
 
+(defn variant-steps
+  "Project one variant per step so a large component library can yield."
+  [snapshot components layout]
+  (mapcat
+   (fn [{:keys [component-set placements] :as block}]
+     (lazy-seq
+      (let [container (when (variant-container? component-set)
+                        (variant-container-shape snapshot block))]
+        (concat
+         (when container
+           [(fn [acc] (assoc acc (:id container) container))])
+         (map (fn [{:keys [component-id variant] :as placement}]
+                (fn [acc]
+                  (let [shapes (project-variant-shapes snapshot components placement)
+                        root   (runtime-id snapshot :componentNodes component-id
+                                           (:id variant) (:rootId variant))]
+                    (into acc (if container
+                                (in-variant-container shapes (:id container) component-set variant root)
+                                shapes)))))
+              placements)))))
+   (:blocks layout)))
+
 (defn project-components-page
   "One synthetic page holding the main instance of every Component Set variant.
   Penpot resolves a component through (main-instance-page, main-instance-id),
@@ -529,34 +551,10 @@
   [snapshot components {:keys [blocks] :as layout}]
   (let [page-id  (-> snapshot :runtime :componentsPage uuid/parse)
         labels   (components-page-decorations snapshot page-id layout)
-        shapes   (reduce
-                  (fn [acc {:keys [component-set placements] :as block}]
-                    (let [container? (variant-container? component-set)
-                          container  (when container?
-                                       (variant-container-shape snapshot block))]
-                      (reduce
-                       (fn [acc {:keys [component-id variant] :as placement}]
-                         (let [shapes (project-variant-shapes snapshot
-                                                              components
-                                                              placement)
-                               root   (runtime-id snapshot
-                                                  :componentNodes
-                                                  component-id
-                                                  (:id variant)
-                                                  (:rootId variant))]
-                           (merge acc
-                                  (if container?
-                                    (in-variant-container shapes
-                                                          (:id container)
-                                                          component-set
-                                                          variant
-                                                          root)
-                                    shapes))))
-                       (cond-> acc
-                         container? (assoc (:id container) container))
-                       placements)))
-                  (into {} (comp cat (map (juxt :id identity))) labels)
-                  blocks)
+        variants (or (:prepared-variants layout)
+                     (reduce (fn [acc step] (step acc)) {}
+                             (variant-steps snapshot components layout)))
+        shapes   (into variants (comp cat (map (juxt :id identity))) labels)
         root-ids (into (mapv (comp :id first) labels)
                        (map (fn [{:keys [component-id component-set placements]}]
                               (if (variant-container? component-set)

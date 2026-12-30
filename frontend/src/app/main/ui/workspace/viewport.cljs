@@ -21,6 +21,7 @@
    [app.main.features :as features]
    [app.main.refs :as refs]
    [app.main.smallpen :as smallpen]
+   [app.main.smallpen.viewport :as spv]
    [app.main.store :as st]
    [app.main.ui.context :as ctx]
    [app.main.ui.flex-controls :as mfc]
@@ -278,6 +279,25 @@
                                    (cond-> base-objects
                                      path-editing?
                                      (assoc-in [edition :hidden] true)))
+        visible-roots            (mf/with-memo [render-objects vbox zoom selected edition]
+                                   (when (smallpen/enabled?)
+                                     (spv/visible-roots render-objects vbox zoom selected edition)))
+        visible-roots            (ui-hooks/use-equal-memo visible-roots)
+        visible-ids              (mf/with-memo [render-objects visible-roots vbox zoom selected edition transform]
+                                   (when visible-roots
+                                     (if (or transform (< (count render-objects) 256))
+                                       (spv/visible-ids render-objects visible-roots)
+                                       (spv/visible-layers render-objects visible-roots vbox zoom selected edition))))
+        visible-ids              (ui-hooks/use-equal-memo visible-ids)
+        grid-frames              (mf/with-memo [objects visible-ids]
+                                   (if visible-ids
+                                     (into [] (comp (keep (d/getf objects))
+                                                    (filter cfh/frame-shape?)) visible-ids)
+                                     (ctt/get-frames objects)))
+        empty-grids              (mf/with-memo [grid-frames]
+                                   (filterv #(and (ctl/grid-layout? %)
+                                                  (empty? (:shapes %)))
+                                            grid-frames))
         show-selrect?            (and selrect (or (empty? drawing) path-editing?) (not text-editing?))
         show-measures?           (and (not transform)
                                       (not path-editing?)
@@ -376,6 +396,7 @@
             {:key (dm/str "viewport-texts-" page-id "-" vern)
              :page-id page-id
              :objects objects
+             :visible-ids visible-ids
              :modifiers modifiers
              :edition edition}])]]]
 
@@ -432,11 +453,13 @@
       [:& (mf/provider ctx/current-vbox) {:value vbox'}
        [:& (mf/provider use/include-metadata-ctx) {:value (dbg/enabled? :show-export-metadata)}
         ;; Render root shape
-        [:& shapes/root-shape {:key (str page-id)
-                               :objects render-objects
-                               :active-frames @active-frames
-                               ;; disable thumbnails when previewing a version
-                               :disable-thumbnails (some? preview-id)}]]]]
+        [:& (mf/provider ctx/visible-frame-layers) {:value visible-ids}
+         [:& shapes/root-shape {:key (str page-id)
+                                :objects render-objects
+                                :visible-roots visible-roots
+                                :active-frames @active-frames
+                                ;; disable thumbnails when previewing a version
+                                :disable-thumbnails (some? preview-id)}]]]]]
 
      [:svg.viewport-controls
       {:xmlns "http://www.w3.org/2000/svg"
@@ -612,7 +635,8 @@
 
        (when show-grids?
          [:> frame-grid/frame-grid*
-          {:zoom zoom
+          {:frames grid-frames
+           :zoom zoom
            :selected selected
            :transform transform
            :focus focus}])
@@ -726,7 +750,8 @@
 
           (when show-prototypes?
             [:> interactions/interactions*
-             {:selected selected
+             {:vbox vbox
+              :selected selected
               :page-id page-id
               :zoom zoom
               :objects objects-modified
@@ -760,10 +785,8 @@
                        (get base-objects @hover-top-frame-id))
             :view-only (not show-grid-editor?)}])
 
-        (for [frame (ctt/get-frames objects)]
-          (when (and (ctl/grid-layout? frame)
-                     (empty? (:shapes frame))
-                     (not= edition (:id frame))
+        (for [frame empty-grids]
+          (when (and (not= edition (:id frame))
                      (not= @hover-top-frame-id (:id frame)))
             [:& grid-layout/editor
              {:zoom zoom

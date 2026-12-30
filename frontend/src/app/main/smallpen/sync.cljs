@@ -736,9 +736,19 @@
         (js/console.error "SmallPen package is invalid; keeping the last valid workspace read-only"))
       nil)))
 
+(defn- check-active-package
+  [_]
+  (when (:package-session-id @workspace-state)
+    ;; Notifications arrive through the normal event stream. A connection
+    ;; failure here leaves the periodic disk audit in charge.
+    (-> (post-json "/v1/refresh" {})
+        (.catch (constantly nil)))))
+
 (defn start-events!
   []
   (some-> @event-source (.close))
+  (.removeEventListener js/window "focus" check-active-package)
+  (.addEventListener js/window "focus" check-active-package)
   (let [source (js/EventSource. (endpoint "/v1/events"))]
     (set! (.-onmessage source)
           (fn [event]

@@ -63,16 +63,18 @@
   (let [objects             (obj/get props "objects")
         active-frames       (obj/get props "active-frames")
         disable-thumbnails  (obj/get props "disable-thumbnails")
+        visible-roots       (obj/get props "visible-roots")
         shapes              (cfh/get-immediate-children objects)
         vbox                (mf/use-ctx ctx/current-vbox)
 
         frame-overlap? (mf/with-memo [vbox objects]
                          #(make-is-frame-overlap vbox objects))
 
-        shapes         (mf/with-memo [shapes vbox frame-overlap?]
-                         (cond->> shapes
-                           (some? vbox)
-                           (filter frame-overlap?)))]
+        shapes         (mf/with-memo [shapes vbox frame-overlap? visible-roots]
+                         (cond
+                           visible-roots (filter #(contains? visible-roots (:id %)) shapes)
+                           vbox          (filter frame-overlap? shapes)
+                           :else         shapes))]
 
     [:g {:id (dm/str "shape-" uuid/zero)}
      [:& (mf/provider ctx/active-frames) {:value active-frames}

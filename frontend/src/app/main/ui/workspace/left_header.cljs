@@ -14,9 +14,9 @@
    [app.main.data.workspace.colors :as dc]
    [app.main.refs :as refs]
    [app.main.router :as rt]
+   [app.main.smallpen.ui.brand :as brand]
    [app.main.store :as st]
    [app.main.ui.ds.foundations.assets.icon :as i :refer [icon*]]
-   [app.main.ui.ds.foundations.assets.raw-svg :as raw-svg :refer [raw-svg*]]
    [app.main.ui.workspace.main-menu :as main-menu]
    [app.util.dom :as dom]
    [app.util.i18n :as i18n :refer [tr]]
@@ -95,8 +95,7 @@
      [:a {:href recent-href
           :on-click go-back
           :class (stl/css :main-icon)}
-      [:> raw-svg* {:id raw-svg/penpot-logo-icon
-                    :class (stl/css :logo)}]]
+      [:> brand/logo* {:class (stl/css :logo)}]]
      [:div {:alt (tr "workspace.sitemap")
             :class (stl/css :project-tree)}
       ;; Opens the project files in a new tab, as it always did.

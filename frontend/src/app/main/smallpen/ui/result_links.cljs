@@ -174,7 +174,7 @@
                  :width (* zoom (:width rect)) :height (* zoom (:height rect))
                  :fill "#008b80" :fill-opacity 0.09 :stroke "#008b80" :stroke-width 2}])
        [:path {:d (str "M" sx "," sy " L" x "," y) :stroke "#008b80"
-              :stroke-dasharray "4 3" :stroke-width 2}]])))
+               :stroke-dasharray "4 3" :stroke-width 2}]])))
 
 (defn- editable-target?
   [target]
@@ -298,10 +298,32 @@
      :multi?     multi?
      :items      items}))
 
+(defn viewport-box
+  "Zoom into the same coordinates as the paths, allowing for bends and arrowheads."
+  [{:keys [x y width height]} zoom]
+  (when (and x y width height)
+    {:x1 (- (* zoom x) 32)
+     :y1 (- (* zoom y) 32)
+     :x2 (+ (* zoom (+ x width)) 32)
+     :y2 (+ (* zoom (+ y height)) 32)}))
+
+(defn geometry-lookup
+  "One cache per scene and zoom. Panning, hover and marquee reuse the same routes."
+  [objects zoom bands lanes]
+  (memoize
+   (fn [id index]
+     (let [shape (get objects id)]
+       (link-geometries shape (nth (:interactions shape) index)
+                        index objects zoom (get lanes [id index]) bands)))))
+
+(defn visible-items
+  [items clip]
+  (if clip (filterv #(link-intersects-rect? % clip) items) items))
+
 (defn links-in-selrect
   "Return the set of {:id :index :slot} link items whose path or pill
   intersects `selrect` (given in canvas coordinates)."
-  [entries objects zoom bands lanes selrect]
+  [entries zoom geometry selrect]
   (if-not selrect
     #{}
     (let [x1  (min (:x1 selrect) (:x2 selrect))
@@ -313,10 +335,8 @@
                :x2 (* zoom x2)
                :y2 (* zoom y2)}]
       (into #{}
-            (for [[shape index interaction] entries
-                  :let [level           (get lanes [(:id shape) index])
-                        {:keys [items]} (link-geometries shape interaction index objects zoom level bands)]
-                  item items
+            (for [[shape index _] entries
+                  item (:items (geometry (:id shape) index))
                   :when (link-intersects-rect? item box)]
               (select-keys item [:id :index :slot]))))))
 
@@ -497,14 +517,18 @@
              :stroke ink :stroke-width 1.8 :stroke-linecap "round" :pointer-events "none"}]]))
 
 (mf/defc result-links*
-  [{:keys [shape interaction objects zoom selected index level bands preview-links]}]
+  [{:keys [shape interaction objects zoom selected index geometry clip preview-links]}]
   (let [branchable?    (outcomes/supported? interaction)
         hovered        (mf/use-state nil)
         drag           (use-drag)
         selected-links (mf/deref outcomes/selected-links)
         selection      (mf/deref outcomes/selected-branch)
         {:keys [origin-x start-y junction-y multi? items]}
-        (link-geometries shape interaction index objects zoom level bands)
+        geometry
+        visible        (if @drag items (visible-items items clip))
+        stem?          (and multi? (seq items)
+                            (or @drag (nil? clip)
+                                (segment-intersects-rect? [origin-x start-y] [origin-x junction-y] clip)))
         edit           (fn [slot target toggle?]
                          (let [item {:id (:id shape) :index index :slot slot}]
                            (cond
@@ -555,64 +579,65 @@
                            (some? chosen)
                            (seq selected-links)
                            (seq preview-links))]
-    [:g {:transform (str "scale(" (/ 1 zoom) ")")}
-     (when (and multi? (seq items))
-       [:g {:pointer-events "none"}
-        [:path {:d (str "M" origin-x "," start-y " V" (- junction-y 11))
-                :stroke (if active? "#008b80" "var(--df-secondary)")
-                :stroke-width 1.8 :fill "none"}]
-        [:circle {:cx origin-x :cy start-y
-                  :r 4 :fill "#fff"
+    (when (or stem? (seq visible) @drag)
+      [:g {:transform (str "scale(" (/ 1 zoom) ")")}
+       (when stem?
+         [:g {:pointer-events "none"}
+          [:path {:d (str "M" origin-x "," start-y " V" (- junction-y 11))
                   :stroke (if active? "#008b80" "var(--df-secondary)")
-                  :stroke-width 2}]])
-     (for [{:keys [label short width destination slot route path x tx ty cx lane]} items]
-       (let [item           {:id (:id shape) :index index :slot slot}
-             selected-item? (or (= chosen slot)
-                                (contains? selected-links item))
-             preview-item?  (contains? preview-links item)
-             focus?         (or (= @hovered slot) selected-item? preview-item?)
-             color          (cond
-                              (or active? focus?) "#008b80"
-                              (contains? selected destination) "var(--color-accent-quaternary)"
-                              :else "var(--df-secondary)")
-             handlers       (link-handlers drag slot objects zoom #(edit slot %1 %2))]
-         [:g {:key slot
-              :data-result-link "true"
-              :data-selected (when selected-item? "true")
-              :data-preview (when preview-item? "true")
-              :data-result (when multi? label)
-              :data-route (get route :kind "branch")
-              :opacity (if (and any-focused? (not focus?)) 0.32 1)
-              :on-pointer-enter #(reset! hovered slot)
-              :on-pointer-leave #(reset! hovered nil)
-              :on-context-menu #(when (.-ctrlKey %)
-                                  (dom/prevent-default %)
-                                  (dom/stop-propagation %))
-              :style {:cursor "pointer"}
-              :on-pointer-down (:on-pointer-down handlers)
-              :on-pointer-move (:on-pointer-move handlers)
-              :on-pointer-up (:on-pointer-up handlers)
-              :on-pointer-cancel (:on-pointer-cancel handlers)
-              :on-lost-pointer-capture (:on-lost-pointer-capture handlers)}
-          [:title (str label " → " (get-in objects [destination :name]))]
-          [:path {:d path :stroke "transparent" :stroke-width 12 :fill "none" :pointer-events "stroke"}]
-          [:path {:d path :stroke color :stroke-width (if focus? 2.6 1.8)
-                  :stroke-dasharray (when (= "return" (:kind route)) "5 4")
-                  :fill "none" :pointer-events "none"}]
-          [:path {:transform (str "translate(" tx "," ty ") rotate(" (get route :angle 0) ")")
-                  :d "M-5,8 L0,1 L5,8" :stroke color :fill "none"
-                  :stroke-linecap "round" :stroke-linejoin "round" :stroke-width 2.2}]
-          (when-not multi?
-            [:circle {:cx (get route :x x) :cy (get route :y start-y)
-                      :r 4 :fill "#fff" :stroke color :stroke-width 2}])
-          (when (or active? focus? (empty? selected))
-            [:g {:transform (str "translate(" cx "," lane ")")}
-             [:rect {:x (- (/ width 2)) :y -11 :width width :height 22 :rx 11
-                     :fill (if focus? color "#f6fffd") :stroke color}]
-             [:text {:y 4 :text-anchor "middle" :font-size 12 :font-weight 600
-                     :fill (cond focus? "#fff" active? "#006960" :else "#465665") :pointer-events "none"}
-              short]])]))
-     (when (and multi? branchable? (seq items))
-       [:> branch-port* {:x origin-x :y junction-y :active active? :index index
-                         :drag drag :objects objects :zoom zoom :on-complete add-outcome}])
-     [:> drag-preview* {:state @drag :zoom zoom}]]))
+                  :stroke-width 1.8 :fill "none"}]
+          [:circle {:cx origin-x :cy start-y
+                    :r 4 :fill "#fff"
+                    :stroke (if active? "#008b80" "var(--df-secondary)")
+                    :stroke-width 2}]])
+       (for [{:keys [label short width destination slot route path x tx ty cx lane]} visible]
+         (let [item           {:id (:id shape) :index index :slot slot}
+               selected-item? (or (= chosen slot)
+                                  (contains? selected-links item))
+               preview-item?  (contains? preview-links item)
+               focus?         (or (= @hovered slot) selected-item? preview-item?)
+               color          (cond
+                                (or active? focus?) "#008b80"
+                                (contains? selected destination) "var(--color-accent-quaternary)"
+                                :else "var(--df-secondary)")
+               handlers       (link-handlers drag slot objects zoom #(edit slot %1 %2))]
+           [:g {:key slot
+                :data-result-link "true"
+                :data-selected (when selected-item? "true")
+                :data-preview (when preview-item? "true")
+                :data-result (when multi? label)
+                :data-route (get route :kind "branch")
+                :opacity (if (and any-focused? (not focus?)) 0.32 1)
+                :on-pointer-enter #(reset! hovered slot)
+                :on-pointer-leave #(reset! hovered nil)
+                :on-context-menu #(when (.-ctrlKey %)
+                                    (dom/prevent-default %)
+                                    (dom/stop-propagation %))
+                :style {:cursor "pointer"}
+                :on-pointer-down (:on-pointer-down handlers)
+                :on-pointer-move (:on-pointer-move handlers)
+                :on-pointer-up (:on-pointer-up handlers)
+                :on-pointer-cancel (:on-pointer-cancel handlers)
+                :on-lost-pointer-capture (:on-lost-pointer-capture handlers)}
+            [:title (str label " → " (get-in objects [destination :name]))]
+            [:path {:d path :stroke "transparent" :stroke-width 12 :fill "none" :pointer-events "stroke"}]
+            [:path {:d path :stroke color :stroke-width (if focus? 2.6 1.8)
+                    :stroke-dasharray (when (= "return" (:kind route)) "5 4")
+                    :fill "none" :pointer-events "none"}]
+            [:path {:transform (str "translate(" tx "," ty ") rotate(" (get route :angle 0) ")")
+                    :d "M-5,8 L0,1 L5,8" :stroke color :fill "none"
+                    :stroke-linecap "round" :stroke-linejoin "round" :stroke-width 2.2}]
+            (when-not multi?
+              [:circle {:cx (get route :x x) :cy (get route :y start-y)
+                        :r 4 :fill "#fff" :stroke color :stroke-width 2}])
+            (when (or active? focus? (empty? selected))
+              [:g {:transform (str "translate(" cx "," lane ")")}
+               [:rect {:x (- (/ width 2)) :y -11 :width width :height 22 :rx 11
+                       :fill (if focus? color "#f6fffd") :stroke color}]
+               [:text {:y 4 :text-anchor "middle" :font-size 12 :font-weight 600
+                       :fill (cond focus? "#fff" active? "#006960" :else "#465665") :pointer-events "none"}
+                short]])]))
+       (when (and stem? branchable?)
+         [:> branch-port* {:x origin-x :y junction-y :active active? :index index
+                           :drag drag :objects objects :zoom zoom :on-complete add-outcome}])
+       [:> drag-preview* {:state @drag :zoom zoom}]])))

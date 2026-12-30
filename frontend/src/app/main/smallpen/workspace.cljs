@@ -40,13 +40,10 @@
   (js/sessionStorage.setItem
    "smallpen-home-notice"
    (js/JSON.stringify (clj->js notice)))
-  (let [home (home-url)]
-    (let [target (.-href home)]
-      (if (= target (.-href js/location))
-        ;; Already on Home: the atom above is enough.
-        nil
-        ;; A full navigation also recovers a failed workspace bootstrap.
-        (.replace js/location target)))))
+  (let [target (.-href (home-url))]
+    ;; A full navigation also recovers a failed workspace bootstrap.
+    (when-not (= target (.-href js/location))
+      (.replace js/location target))))
 
 (defn workspace
   []
@@ -130,15 +127,21 @@
       ;; 文件切换是完整的 Package 边界。旧修订、能力和会话都不能跨文件继承。
       (reset! workspace-state next-state))))
 
-(defn project-file
-  [snapshot id libraries]
+(defn- assemble-file
+  [snapshot id libraries prepared]
   (let [project-id (-> snapshot :runtime :project uuid/parse)
         result     (projection/project-snapshot
                     snapshot
                     {:file-id id
                      :libraries libraries
+                     :prepared-pages (:pages prepared)
+                     :prepared-layout (:layout prepared)
                      :project-id project-id})]
     (:file result)))
+
+(defn project-file
+  [snapshot id libraries]
+  (assemble-file snapshot id libraries nil))
 
 (def history-cleared-key "smallpen-history-cleared")
 
@@ -168,7 +171,7 @@
       (tr "smallpen.load.repair-read-only"))))
 
 (defn- project-workspace-file
-  [snapshot id]
+  [snapshot id prepared]
   (let [project-id (-> snapshot :runtime :project uuid/parse)
         team-id    local-team-id
         libraries (or (:libraries snapshot) [])]
@@ -210,21 +213,31 @@
            :level :error
            :timeout 12000
            :type :toast}))))
-    (project-file snapshot id libraries)))
+    (assemble-file snapshot id libraries prepared)))
 
 (defn open-workspace
   [{:keys [id]}]
   (select-file! id)
-  (snapshot-result #(project-workspace-file % id)))
+  (->> (snapshot-result identity)
+       (rx/mapcat
+        (fn [snapshot]
+          (->> (projection/project-pages-progressively snapshot nil)
+               (rx/mapcat
+                (fn [pages]
+                  (->> (projection/prepare-components snapshot)
+                       (rx/map #(project-workspace-file snapshot id {:pages pages :layout %}))))))))))
 
 (defn open-viewer
   [{:keys [file-id]}]
   (select-file! file-id)
+  ;; Viewer links may cross canvases, including ones never visited in the editor.
+  (when (:revision @workspace-state)
+    (reset! workspace-promise nil))
   (snapshot-result
    (fn [snapshot]
      (local-session/viewer-bundle
       snapshot
-      (project-workspace-file snapshot file-id)))))
+      (project-workspace-file snapshot file-id nil)))))
 
 (defn current-revision
   "The Package revision the open workspace was projected from."

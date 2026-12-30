@@ -66,6 +66,7 @@ jobs:
         working-directory: smallpen/apps/desktop/dist
         run: |
           zip -qry SmallPen-macOS-arm64-unsigned.zip SmallPen.app
+          python3 ../../../scripts/report-size.py SmallPen-macOS-arm64-unsigned.zip
           sha256sum SmallPen-macOS-arm64-unsigned.zip > SHA256SUMS
           printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -86,6 +87,8 @@ jobs:
         working-directory: smallpen/apps/desktop/dist
         run: |
           Compress-Archive -Path SmallPen-Windows-x64 -DestinationPath SmallPen-Windows-x64.zip
+          python ../../../scripts/report-size.py SmallPen-Windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $digest = (Get-FileHash SmallPen-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
           "$digest  SmallPen-Windows-x64.zip" | Set-Content SHA256SUMS
           $env:GITHUB_SHA | Set-Content SOURCE_COMMIT
@@ -110,7 +113,7 @@ jobs:
           if [[ "$TARGET_PLATFORM" == "macOS" ]]; then
             node smallpen/apps/desktop/scripts/verify-macos-bundle.mjs --zip smallpen/apps/desktop/dist/SmallPen-macOS-arm64-unsigned.zip
           else
-            node smallpen/e2e/desktop-smoke.mjs
+            node smallpen/e2e/desktop-smoke.mjs --benchmark
           fi
       - name: Upload desktop test evidence
         if: ${{ failure() && steps.smoke.outcome == 'failure' }}

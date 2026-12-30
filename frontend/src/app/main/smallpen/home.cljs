@@ -7,6 +7,7 @@
   (:require
    [app.main.router :as rt]
    [app.main.smallpen :as smallpen]
+   [app.main.smallpen.ui.brand :as brand]
    [app.main.store :as st]
    [app.main.ui.ds.buttons.button :refer [button*]]
    [app.main.ui.ds.controls.input :refer [input*]]
@@ -375,11 +376,13 @@
            (tr "labels.open"))]]]]
 
      [:header {:class (stl/css :header)}
-      [:div
-       [:> heading* {:level 1 :typography t/display}
-        "SmallPen"]
-       [:> text* {:class (stl/css :subtitle) :typography t/body-large}
-        (tr "smallpen.home.subtitle")]]
+      [:div {:class (stl/css :brand)}
+       [:> brand/logo* {:class (stl/css :brand-logo) :decorative true}]
+       [:div
+        [:> heading* {:level 1 :typography t/display}
+         "SmallPen"]
+        [:> text* {:class (stl/css :subtitle) :typography t/body-large}
+         (tr "smallpen.home.subtitle")]]]
       [:div {:class (stl/css :header-actions)}
        [:> button* {:icon i/add :on-click new-package}
         (tr "smallpen.home.new-package")]

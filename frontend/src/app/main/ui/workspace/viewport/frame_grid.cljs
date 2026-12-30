@@ -166,9 +166,8 @@
 
 (mf/defc frame-grid*
   {::mf/wrap [mf/memo]}
-  [{:keys [zoom transform selected focus vbox clip-rulers] :or {clip-rulers false}}]
-  (let [frames        (mf/deref refs/workspace-frames)
-        frames        (mf/with-memo [frames]
+  [{:keys [frames zoom transform selected focus vbox clip-rulers] :or {clip-rulers false}}]
+  (let [frames        (mf/with-memo [frames]
                         (into [] (filter has-grid?) frames))
         transforming  (when (some? transform) selected)]
 

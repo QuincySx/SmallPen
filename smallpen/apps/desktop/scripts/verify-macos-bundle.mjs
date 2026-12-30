@@ -113,6 +113,14 @@ export async function verifyMacosBundle(
   const info = await readInfoPlist(appPath);
   assert.equal(info.CFBundleIdentifier, "app.smallpen.desktop");
   assert.equal(info.CFBundleExecutable, "SmallPen");
+  assert.match(info.CFBundleIconFile, /^[^/]+\.icns$/);
+  const icon = await readFile(
+    join(appPath, "Contents/Resources", info.CFBundleIconFile),
+  );
+  assert.ok(
+    icon.equals(await readFile(join(root, "assets/SmallPen.icns"))),
+    "The macOS bundle must use the SmallPen icon",
+  );
   if (expectedVersion)
     assert.equal(info.CFBundleShortVersionString, expectedVersion);
   const docTypes = Array.isArray(info.CFBundleDocumentTypes)

@@ -4,6 +4,7 @@ import {
   access,
   mkdir,
   mkdtemp,
+  readFile,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -98,6 +99,10 @@ test(
         join(frontend, file),
         file.endsWith("html") ? "<!doctype html><title>SmallPen</title>" : "",
       );
+    for (const folder of ["images/features", "rendering-runtime"]) {
+      await mkdir(join(frontend, folder), { recursive: true });
+      await writeFile(join(frontend, folder, "unused"), "");
+    }
     const resources = join(root, "resources");
     await stagePayload(
       fileURLToPath(new URL("../", import.meta.url)),
@@ -112,6 +117,13 @@ test(
     await access(
       join(resources, "app/node_modules/@smallpen/local-package/assets/fonts"),
     );
+    for (const folder of ["images/features", "rendering-runtime"])
+      await assert.rejects(access(join(resources, "frontend/resources/public", folder)), { code: "ENOENT" });
+    await assert.rejects(access(join(resources, "app/node_modules/opentype.js/dist/opentype.min.js.map")), { code: "ENOENT" });
+    const webAssets = join(resources, "app/node_modules/@smallpen/web/assets");
+    await access(join(webAssets, "smallpen-192.png"));
+    await access(join(webAssets, "smallpen-mark.png"));
+    await access(join(webAssets, "favicon.ico"));
     await access(join(resources, "app/node_modules/@smallpen/local-package/runtime/render-wasm.wasm"));
     const child = spawn(
       process.execPath,
@@ -151,12 +163,24 @@ test(
     assert.equal(ready.status, "ready", errors);
     assert.equal(new URL(ready.web).search, "?screen=smallpen-home");
     assert.equal((await fetch(new URL("/health", ready.web))).status, 200);
+    const kernel = await fetch(new URL("/js/build-123/render-wasm.wasm", ready.web));
+    assert.equal(kernel.status, 200);
+    assert.equal(kernel.headers.get("content-type"), "application/wasm");
+    assert.equal(kernel.headers.get("content-encoding"), null);
+    assert.deepEqual(Buffer.from(await kernel.arrayBuffer()),
+      await readFile(join(resources, "app/node_modules/@smallpen/local-package/runtime/render-wasm.wasm")));
     child.stdin.end();
     const [code] = await closed;
     assert.equal(code, 0, errors);
     await assert.rejects(fetch(new URL("/health", ready.web)));
   },
 );
+
+const assets = fileURLToPath(
+  new URL("../apps/desktop/assets", import.meta.url),
+);
+const macIcon = join(assets, "SmallPen.icns");
+const windowsIcon = join(assets, "SmallPen.ico");
 
 test("Desktop build target allows Linux cross-packaging for macOS arm64 with rcodesign", () => {
   assert.deepEqual(
@@ -171,17 +195,16 @@ test("Desktop build target allows Linux cross-packaging for macOS arm64 with rco
       arch: "arm64",
       signer: "rcodesign",
       rcodesign: "/opt/rcodesign",
+      icon: macIcon,
     },
   );
-  assert.deepEqual(
-    resolveBuildTarget([], "darwin", "arm64", {}),
-    {
-      platform: "darwin",
-      arch: "arm64",
-      signer: "codesign",
-      rcodesign: "rcodesign",
-    },
-  );
+  assert.deepEqual(resolveBuildTarget([], "darwin", "arm64", {}), {
+    platform: "darwin",
+    arch: "arm64",
+    signer: "codesign",
+    rcodesign: "rcodesign",
+    icon: macIcon,
+  });
   assert.deepEqual(
     resolveBuildTarget(
       ["--signer", "rcodesign", "--rcodesign", "/tmp/rcodesign"],
@@ -194,6 +217,7 @@ test("Desktop build target allows Linux cross-packaging for macOS arm64 with rco
       arch: "arm64",
       signer: "rcodesign",
       rcodesign: "/tmp/rcodesign",
+      icon: macIcon,
     },
   );
   assert.deepEqual(resolveBuildTarget([], "win32", "x64", {}), {
@@ -201,6 +225,7 @@ test("Desktop build target allows Linux cross-packaging for macOS arm64 with rco
     arch: "x64",
     signer: undefined,
     rcodesign: "rcodesign",
+    icon: windowsIcon,
   });
 
   assert.throws(
@@ -237,6 +262,27 @@ test("Desktop build target allows Linux cross-packaging for macOS arm64 with rco
     () => resolveBuildTarget(["--platform"], "linux", "x64", {}),
     /Missing value/,
   );
+});
+
+test("Desktop icons ship as ICNS and multi-size ICO resources", async () => {
+  const icns = await readFile(macIcon);
+  assert.equal(icns.toString("ascii", 0, 4), "icns");
+  assert.equal(icns.readUInt32BE(4), icns.length);
+
+  const ico = await readFile(windowsIcon);
+  assert.equal(ico.readUInt16LE(0), 0);
+  assert.equal(ico.readUInt16LE(2), 1);
+  const sizes = new Set();
+  for (let i = 0; i < ico.readUInt16LE(4); i++) {
+    const entry = 6 + i * 16;
+    assert.equal(ico[entry], ico[entry + 1]);
+    sizes.add(ico[entry] || 256);
+    const length = ico.readUInt32LE(entry + 8);
+    const offset = ico.readUInt32LE(entry + 12);
+    assert.ok(length > 0 && offset + length <= ico.length);
+  }
+  for (const size of [16, 32, 256])
+    assert.ok(sizes.has(size), `Missing ${size}px Windows icon`);
 });
 
 test("ASAR integrity digest computation and binary slot patching match Electron v1 layout", async (t) => {

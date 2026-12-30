@@ -36,6 +36,37 @@
                 "="
                 (js/encodeURIComponent value))))))
 
+(defn- tree-key
+  [key]
+  (if (number? key) key (keyword key)))
+
+(defn unpack-editor-rows
+  "Restore the normal projection input, sharing immutable attribute maps."
+  [{:keys [editorRows] :as snapshot}]
+  (if-not editorRows
+    snapshot
+    (let [{:keys [attributes trees]} editorRows]
+      (reduce
+       (fn [result [path runtime-path rows]]
+         (let [ids-path (into [:runtime] (map keyword) runtime-path)
+               child-id (fn [child]
+                          (if (number? child) (first (nth rows child)) child))
+               nodes    (into {}
+                              (map (fn [[id _ index children :as row]]
+                                     [(keyword id)
+                                      (cond-> (assoc (nth attributes index) :id id)
+                                        (= 4 (count row))
+                                        (assoc :children (when children (mapv child-id children))))]))
+                              rows)
+               ids      (into (get-in result ids-path)
+                              (map (fn [[id runtime-id]] [(keyword id) runtime-id]))
+                              rows)]
+           (-> result
+               (assoc-in (conj (into [:entries] (map tree-key) path) :nodes) nodes)
+               (assoc-in ids-path ids))))
+       (dissoc snapshot :editorRows)
+       trees))))
+
 (defn- response-json
   [response]
   (-> (.json response)
@@ -43,7 +74,7 @@
        (fn [body]
          (let [value (js->clj body :keywordize-keys true)]
            (if (.-ok response)
-             value
+             (unpack-editor-rows value)
              (let [error (:error value)]
                (throw (ex-info (or (:message error) "SmallPen backend request failed")
                                {:type :smallpen-backend
@@ -96,22 +127,37 @@
                                     :code :local-directory-save-failed}
                            cause)))))))
 
+(defn- workspace-path
+  []
+  ;; Only the initial editor bootstrap can be partial. Viewer, export and
+  ;; post-commit reprojections need a complete document.
+  (let [search (some-> js/globalThis (unchecked-get "location") (unchecked-get "search"))
+        params (js/URLSearchParams. (or search ""))
+        page   (.get params "page-id")]
+    (str "/v1/workspace?view=editor&encoding=rows-v1"
+         (when (and (= "workspace" (.get params "screen"))
+                    (nil? (:revision @workspace-state))
+                    (seq page))
+           (str "&page-id=" (js/encodeURIComponent page))))))
+
 (defn request
   ([path]
    (request path nil))
   ([path options]
-   (let [options (or options #js {})
-         headers (js/Headers. (unchecked-get options "headers"))
-         file-id (:file-id @workspace-state)]
+   (let [options    (or options #js {})
+         headers    (js/Headers. (unchecked-get options "headers"))
+         file-id    (:file-id @workspace-state)
+         workspace? (= path "/v1/workspace")
+         url        (endpoint (if workspace? (workspace-path) path))]
      (when file-id
        (.set headers "x-smallpen-file" file-id))
      (when-let [session-id (:package-session-id @workspace-state)]
        (.set headers "x-smallpen-package" session-id))
      (unchecked-set options "headers" headers)
-     (-> (if (and file-id (= path "/v1/workspace"))
+     (-> (if (and file-id workspace?)
            (sync-local-directory! file-id)
            (js/Promise.resolve nil))
-         (.then (fn [_] (js/fetch (endpoint path) options)))
+         (.then (fn [_] (js/fetch url options)))
          (.then response-json)
          (.then (fn [value]
                   (if (and file-id (:revision value)

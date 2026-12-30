@@ -12,6 +12,13 @@ import { readJson, writeJson } from "../http-io.mjs";
 export async function handleWorkspaceRoute(ctx, request, response, url, route, description) {
   const { application, workspace, projectedRuntimeIds, packageSessionId } = ctx;
   const { backend, locator } = description;
+  if (request.method === "POST" && route === "/v1/refresh") {
+    await readJson(request);
+    await backend.refresh();
+    // Never return a commit revision: this check must not trigger browser writeback.
+    writeJson(response, 200, { state: backend.status.state });
+    return true;
+  }
   if (request.method === "GET" && route === "/v1/package-files") {
     const snapshot = description.snapshot;
     const revision = url.searchParams.get("revision");
@@ -82,11 +89,27 @@ export async function handleWorkspaceRoute(ctx, request, response, url, route, d
     writeJson(response, 200, result);
     return true;
   }
+  if (request.method === "GET" && route === "/v1/workspace/route") {
+    // Navigation needs only stable ids. Let the editor project the document once.
+    const { manifest, entries, runtime } = description.snapshot;
+    const screen = manifest.entries.screens
+      .map((path) => entries[path])
+      .find((entry) => entry.id === manifest.defaultScreenId);
+    writeJson(response, 200, {
+      fileId: runtime.file,
+      pageId: screen && runtime.pages[screen.id]?.[screen.basePresentationId],
+      packageSessionId: packageSessionId(locator),
+    });
+    return true;
+  }
   if (request.method === "GET" && route === "/v1/workspace") {
     // Boards sit where the canvas layout puts them (core canvases.mjs).
     const effective = withCanvasPositions(projectEffectiveSnapshot(editorSnapshot(ctx, backend)));
     const projected = await createWebWorkspaceSnapshot(effective, {
       sessionRuntimeIds: projectedRuntimeIds.get(locator),
+      editorOnly: url.searchParams.get("view") === "editor",
+      pageIds: url.searchParams.getAll("page-id"),
+      compact: url.searchParams.get("encoding") === "rows-v1",
     });
     const { blobs: _blobs, ...snapshot } = projected;
     const projectionWarnings = projected.projectionErrors.map((error) => ({

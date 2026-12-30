@@ -18,6 +18,8 @@
    [app.main.data.event :as ev]
    [app.main.data.helpers :as dsh]
    [app.main.data.workspace.viewport-wasm :as dwvw]
+   [app.main.smallpen.runtime :as smallpen]
+   [app.main.smallpen.viewport :as spv]
    [app.util.mouse :as mse]
    [beicon.v2.core :as rx]
    [potok.v2.core :as ptk]))
@@ -52,6 +54,7 @@
             (let [page-id (:current-page-id state)
                   objects (dsh/lookup-page-objects state page-id)
                   shapes  (cfh/get-immediate-children objects)
+                  shapes  (if (smallpen/enabled?) (spv/initial-shapes objects shapes) shapes)
                   srect   (gsh/shapes->rect shapes)
                   local   (assoc local :vport size :zoom 1 :zoom-inverse 1 :hide-toolbar false)]
 

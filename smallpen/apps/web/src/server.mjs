@@ -1,3 +1,5 @@
+import { createReadStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
@@ -20,10 +22,24 @@ const SAFE_SHADOW_MODULE_LOADED_CALL = "globalThis.shadow?.cljs?.devtools?.clien
 const defaultFrontendRoot = fileURLToPath(new URL("../../../../frontend/resources/public/", import.meta.url));
 const browserFilesPath = fileURLToPath(new URL("./browser-files.mjs", import.meta.url));
 const localFilesPath = fileURLToPath(new URL("./local-files.mjs", import.meta.url));
+const ICONS = [32, 192, 512, 180].map((size) => ({
+  file: `smallpen-${size}.png`,
+  rel: size === 180 ? "apple-touch-icon" : "icon",
+  size,
+}));
+const BRAND_ASSETS = new Map([
+  ["/favicon.ico", "favicon.ico"],
+  ["/apple-touch-icon.png", "smallpen-180.png"],
+  ["/smallpen/brand/smallpen-mark.png", "smallpen-mark.png"],
+  ...ICONS.map(({ file }) => [`/smallpen/brand/${file}`, file]),
+]);
+const ICON_LINKS = ICONS.map(({ file, rel, size }) =>
+  `<link rel="${rel}" type="image/png" sizes="${size}x${size}" href="/smallpen/brand/${file}">`
+).join("\n");
 
 const CONTENT_TYPES = new Map([
   [".css", "text/css; charset=utf-8"], [".gif", "image/gif"], [".html", "text/html; charset=utf-8"],
-  [".jpeg", "image/jpeg"], [".jpg", "image/jpeg"], [".js", "text/javascript; charset=utf-8"],
+  [".ico", "image/x-icon"], [".jpeg", "image/jpeg"], [".jpg", "image/jpeg"], [".js", "text/javascript; charset=utf-8"],
   [".json", "application/json; charset=utf-8"], [".map", "application/json; charset=utf-8"],
   [".png", "image/png"], [".svg", "image/svg+xml"], [".ttf", "font/ttf"],
   [".wasm", "application/wasm"], [".woff", "font/woff"], [".woff2", "font/woff2"],
@@ -176,10 +192,8 @@ async function fetchJson(url, options) {
   return value;
 }
 
-function workspaceUrl(origin, snapshot) {
-  const screen = snapshot.manifest.entries.screens.map((e) => snapshot.entries[e]).find((e) => e.id === snapshot.manifest.defaultScreenId);
-  const pageId = screen ? snapshot.runtime.pages[screen.id]?.[screen.basePresentationId] : undefined;
-  const route = new URLSearchParams({ screen: "workspace", "file-id": snapshot.runtime.file });
+function workspaceUrl(origin, { fileId, pageId }) {
+  const route = new URLSearchParams({ screen: "workspace", "file-id": fileId });
   if (pageId) route.set("page-id", pageId);
   route.set("layout", "layers");
   const url = new URL("/", origin);
@@ -189,7 +203,7 @@ function workspaceUrl(origin, snapshot) {
 
 function selectedWorkspace(backendUrl, { fileId, packageSessionId } = {}) {
   const headers = packageSessionId ? { "x-smallpen-package": packageSessionId } : fileId ? { "x-smallpen-file": fileId } : undefined;
-  return fetchJson(backendEndpoint(backendUrl, "/v1/workspace"), { headers });
+  return fetchJson(backendEndpoint(backendUrl, "/v1/workspace/route"), { headers });
 }
 
 async function openOrCreatePackage(backendUrl, action, locator) {
@@ -230,15 +244,28 @@ function compressedStaticBody(target, descriptor, body, encoding) {
   return pending;
 }
 
-function prepareStaticBody(target, body) {
-  if (extension(target) !== ".js") return body;
+function prepareHtml(body, script = "") {
   const source = body.toString("utf8");
-  return source.includes(SHADOW_MODULE_LOADED_CALL)
-    ? Buffer.from(source.replaceAll(SHADOW_MODULE_LOADED_CALL, SAFE_SHADOW_MODULE_LOADED_CALL))
-    : body;
+  const at = /^\s*<!doctype\s+html[^>]*>/i.exec(source)?.[0].length ?? 0;
+  const headEnd = source.search(/<\/head\s*>/i);
+  const end = headEnd === -1 ? at : headEnd;
+  // Keep the shared Penpot build untouched, including its debug and release favicons.
+  const head = source.slice(at, end).replace(
+    /<link\b[^>]*\srel\s*=\s*["'](?:shortcut icon|icon|apple-touch-icon)["'][^>]*>/gi, ""
+  );
+  return Buffer.from(`${source.slice(0, at)}${script}${head}${ICON_LINKS}${source.slice(end)}`);
 }
 
-async function serveStatic(request, response, frontendRoot, pathname) {
+function prepareStaticBody(target, body) {
+  if (extension(target) === ".html") return prepareHtml(body);
+  if (extension(target) !== ".js") return body;
+  if (!body.includes(SHADOW_MODULE_LOADED_CALL)) return body;
+  return Buffer.from(body.toString("utf8").replaceAll(
+    SHADOW_MODULE_LOADED_CALL, SAFE_SHADOW_MODULE_LOADED_CALL,
+  ));
+}
+
+async function serveStatic(request, response, frontendRoot, pathname, desktop) {
   const requestedTarget = staticPath(frontendRoot, pathname);
   if (!requestedTarget) return false;
   let target, descriptor;
@@ -246,10 +273,30 @@ async function serveStatic(request, response, frontendRoot, pathname) {
     target = await realpath(requestedTarget);
     if (!isWithinRoot(frontendRoot, target)) return false;
     descriptor = await stat(target);
-  } catch { return false; }
+  } catch (error) {
+    // Packaged editors share the runtime kernel. Never forward a user path
+    // outside the public root, even when a build-id segment is present.
+    if (error.code !== "ENOENT" || !/^\/js\/(?:[a-zA-Z0-9][a-zA-Z0-9._-]*\/)?render-wasm\.wasm$/.test(pathname)) return false;
+    target = fileURLToPath(new URL("../runtime/render-wasm.wasm", import.meta.resolve("@smallpen/local-package")));
+    descriptor = await stat(target);
+  }
   if (!descriptor.isFile()) return false;
+  const ext = extension(target);
+  // Desktop traffic stays on loopback. Avoid buffering and recompressing
+  // large assets in the same utility process that handles editor requests.
+  if (desktop && ext !== ".html" && ext !== ".js") {
+    response.writeHead(200, {
+      "cache-control": "no-store",
+      "content-length": descriptor.size,
+      "content-type": CONTENT_TYPES.get(ext) ?? "application/octet-stream",
+      "x-content-type-options": "nosniff",
+    });
+    if (request.method === "HEAD") response.end();
+    else await pipeline(createReadStream(target), response);
+    return true;
+  }
   let body = prepareStaticBody(target, await readFile(target));
-  const encoding = COMPRESSIBLE_EXTENSIONS.has(extension(target)) && body.length >= MIN_COMPRESSED_BYTES
+  const encoding = !desktop && COMPRESSIBLE_EXTENSIONS.has(extension(target)) && body.length >= MIN_COMPRESSED_BYTES
     ? negotiateEncoding(request.headers["accept-encoding"]) : null;
   if (encoding) body = await compressedStaticBody(target, descriptor, body, encoding);
   response.writeHead(200, {
@@ -270,10 +317,7 @@ function writeRuntimeIndex(request, response, indexBody, backendUrl, desktop, lo
     ? 'globalThis.smallpenLocalFilesReady=import("/smallpen/local-files.mjs");'
     : desktop ? "" : 'globalThis.smallpenNativeFilesReady=import("/smallpen/browser-files.mjs");';
   const script = `<script>globalThis.smallpenRuntime=${runtime};${files}</script>`;
-  const source = indexBody.toString("utf8");
-  const doctype = /^\s*<!doctype\s+html[^>]*>/i.exec(source);
-  const at = doctype ? doctype.index + doctype[0].length : 0;
-  const body = Buffer.from(`${source.slice(0, at)}${script}${source.slice(at)}`);
+  const body = prepareHtml(indexBody, script);
   response.writeHead(200, {
     "cache-control": "no-store",
     "content-length": body.length,
@@ -411,8 +455,15 @@ export async function servePenpotFrontend({
       }
       if (request.method === "GET" || request.method === "HEAD") {
         if (await serveGoogleFont(request, response, url, remoteFetch)) return;
-        if (url.pathname === "/") return writeRuntimeIndex(request, response, await readFile(indexPath), backendUrl, desktop, localFiles);
-        if (await serveStatic(request, response, frontendRoot, url.pathname)) return;
+        if (url.pathname === "/" || url.pathname === "/index.html") {
+          return writeRuntimeIndex(request, response, await readFile(indexPath), backendUrl, desktop, localFiles);
+        }
+        const asset = BRAND_ASSETS.get(url.pathname);
+        if (asset) {
+          const body = await readFile(new URL(`../assets/${asset}`, import.meta.url));
+          return writeResponse(response, 200, CONTENT_TYPES.get(extension(asset)), body);
+        }
+        if (await serveStatic(request, response, frontendRoot, url.pathname, desktop)) return;
       }
       writeError(response, 404, "not_found", "Route not found");
     } catch (error) {

@@ -1,5 +1,5 @@
 import { access, cp, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 // Release bundles keep config.js in js/ but move application modules and
 // WASM under js/<build-id>/. Follow the entry actually used by the page.
@@ -23,9 +23,16 @@ export async function checkFrontend(root) {
 // are half of its text and only a debugger reads them. A local build keeps
 // them in frontend/resources/public.
 export async function copyFrontend(frontendRoot, targetRoot) {
+  const js = await frontendJsDirectory(frontendRoot);
+  // The host serves the verified local-package kernel at the editor URL.
+  const omit = new Set([
+    resolve(frontendRoot, "images/features"),
+    resolve(frontendRoot, "rendering-runtime"),
+    resolve(js, "render-wasm.wasm"),
+  ]);
   await cp(frontendRoot, join(targetRoot, "frontend", "resources", "public"), {
     recursive: true,
     dereference: true,
-    filter: (source) => !source.endsWith(".map"),
+    filter: (source) => !source.endsWith(".map") && !omit.has(resolve(source)),
   });
 }

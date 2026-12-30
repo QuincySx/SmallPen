@@ -12,9 +12,11 @@
    ["react-dom" :as rd]
    ["react-dom/client" :as rdc]
    [app.common.geom.point :as gpt]
+   [app.common.geom.rect :as grc]
    [app.common.uuid :as uuid]
    [app.main.data.workspace.reflow :as wrf]
    [app.main.data.workspace.texts :as dwt]
+   [app.main.smallpen.viewport :as spv]
    [app.main.store :as st]
    [app.main.ui.shapes.text.html-text :as html]
    [app.main.ui.workspace.shapes.text.viewport-texts-html :as vth]
@@ -363,3 +365,44 @@
          (t/is (= 1 (:measures (counts)))
                "once checked, the copy is not measured again")
          (t/is (empty? (errors))))))))
+
+(t/deftest smallpen-culls-whole-boards-and-keeps-selected-descendants
+  (let [a       (uuid/next)
+        b       (uuid/next)
+        child   (uuid/next)
+        frame   {:id a :type :frame :frame-id uuid/zero :parent-id uuid/zero
+                 :selrect (grc/make-rect 0 0 100 100) :shapes []}
+        other   (assoc frame :id b :selrect (grc/make-rect 1000 0 100 100) :shapes [child])
+        objects {uuid/zero {:id uuid/zero :type :frame :shapes [a b]}
+                 a frame b other child {:id child :type :text :parent-id b :frame-id b}}
+        view    (grc/make-rect 0 0 200 200)]
+    (t/is (empty? (spv/visible-roots objects nil 1 #{} nil)))
+    (t/is (= #{a} (spv/visible-roots objects view 1 #{} nil)))
+    (t/is (= #{b} (spv/visible-roots objects (grc/make-rect 900 0 200 200) 1 #{} nil)))
+    (t/is (= #{a b} (spv/visible-roots objects view 1 #{child} nil)))
+    (t/is (= #{a b} (spv/visible-roots objects view 1 #{} child)))
+    (t/is (= #{b child} (spv/visible-ids objects #{b})))
+    (t/is (= [frame other] (spv/initial-shapes objects [frame other])))
+    (t/is (= [frame] (spv/initial-shapes (vec (range 2001)) (repeat 10 frame))))))
+
+(t/deftest smallpen-culls-frame-layers-and-keeps-composites
+  (let [[board nested text mask operand] (repeatedly 5 uuid/next)
+        view    (grc/make-rect 0 0 200 200)
+        far     (grc/make-rect 0 2000 100 100)
+        objects {board {:id board :type :frame :shapes [nested mask]}
+                 nested {:id nested :type :frame :parent-id board :selrect far :points (grc/rect->points far) :shapes [text]}
+                 text {:id text :type :text :parent-id nested :selrect far}
+                 mask {:id mask :type :group :masked-group true :selrect view :shapes [operand]}
+                 operand {:id operand :type :rect :parent-id mask :selrect far}}
+        visible #(spv/visible-layers objects #{board} view 1 %1 %2)]
+    (t/is (= #{board mask operand} (visible #{} nil)))
+    (t/is (= (set (keys objects)) (visible #{text} nil)))
+    (t/is (= (set (keys objects)) (visible #{} text)))))
+
+(t/deftest smallpen-measurement-keeps-in-flight-texts-and-invalidates-edits
+  (let [texts   {:a {} :b {} :c {} :d {}}
+        visible #{:a :frame}
+        ids     #(set (vth/measurement-candidates texts % visible #{:b} {:c :settle :d :check}))]
+    (t/is (= #{:a :b :c} (ids nil)))
+    (t/is (= #{:a :b :c} (ids texts)))
+    (t/is (= #{:a :b :c :d} (ids (dissoc texts :d))))))

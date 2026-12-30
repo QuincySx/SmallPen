@@ -6,16 +6,33 @@
   "SmallPen hooks in the app shell: routing adapter, routes and the commit
   gate."
   (:require
+   ["react-dom/server" :as rds]
    [app.common.uuid :as uuid]
    [app.main.router :as rt]
    [app.main.smallpen.edit-policy :as policy]
    [app.main.smallpen.routing :as sprt]
    [app.main.smallpen.runtime :as sp-runtime]
+   [app.main.smallpen.ui.brand :as brand]
    [app.main.ui.routes :as routes]
    [app.rasterizer :as rasterizer]
    [app.util.globals :as globals]
    [cljs.test :as t :include-macros true]
-   [potok.v2.core :as ptk]))
+   [potok.v2.core :as ptk]
+   [rumext.v2 :as mf]))
+
+(t/deftest shell-logo-follows-the-active-runtime
+  (let [render (fn [enabled? props]
+                 (with-redefs [sp-runtime/enabled? (constantly enabled?)]
+                   (rds/renderToStaticMarkup (mf/element brand/logo* props))))
+        local  (render true #js {})
+        home   (render true #js {:decorative true})
+        hosted (render false #js {})]
+    (t/is (re-find #"src=\"/smallpen/brand/smallpen-mark\.png\"" local))
+    (t/is (re-find #"src=\"/smallpen/brand/smallpen-mark\.png\"" home))
+    (t/is (re-find #"alt=\"SmallPen\"" local))
+    (t/is (re-find #"alt=\"\"" home))
+    (t/is (re-find #"#asset-penpot-logo-icon" hosted))
+    (t/is (not (re-find #"/smallpen/brand/" hosted)))))
 
 (def ^:private test-routes
   #{:workspace :viewer :smallpen-home})

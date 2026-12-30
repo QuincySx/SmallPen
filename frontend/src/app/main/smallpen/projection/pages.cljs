@@ -51,7 +51,7 @@
     (:name screen)
     (str (:name screen) " · " (:name presentation))))
 
-(defn- presentation-parts
+(defn- presentation-steps
   "The shapes, top-level shape ids and prototype flows of one page version,
   for the canvas it is drawn on."
   [snapshot components screen presentation]
@@ -64,35 +64,35 @@
         parents         (parent-index nodes)
         node-path       [:nodes screen-id presentation-id]
         origins         (absolute-origins nodes root-ids)
-        shapes          (->> nodes
-                             (map (fn [[_ node]]
-                                    (project-node snapshot
-                                                  components
-                                                  node-path
-                                                  #(cond-> (screen-plugin-data screen-id presentation-id %)
-                                                     (and (contains? root-id-set %) (:platform presentation))
-                                                     (update :smallpen assoc
-                                                             "screen-name" (:name screen)
-                                                             "platform" (:platform presentation)))
-                                                  origins
-                                                  nodes
-                                                  parents
-                                                  root-id-set
-                                                  node)))
-                             (map (juxt :id identity))
-                             (into {})
-                             resolve-booleans
-                             (show-interaction-destinations nodes))
+        project         (fn [[_ node]]
+                          (let [shape (project-node
+                                       snapshot components node-path
+                                       #(cond-> (screen-plugin-data screen-id presentation-id %)
+                                          (and (contains? root-id-set %) (:platform presentation))
+                                          (update :smallpen assoc
+                                                  "screen-name" (:name screen)
+                                                  "platform" (:platform presentation)))
+                                       origins nodes parents root-id-set node)]
+                            [(:id shape) shape]))
         flows           (project-prototype-flows snapshot
                                                  screen-id
                                                  presentation-id
                                                  (:prototypeFlows presentation))]
-    {:shapes shapes
-     :root-shape-ids (mapv #(node-runtime-id snapshot node-path %) root-ids)
-     :flows flows
-     :page-id page-id
-     :presentation presentation
-     :screen screen}))
+    (concat
+     (map (fn [batch]
+            (fn [state]
+              (update state :shapes #(into (or % {}) (map project) batch))))
+          (partition-all 64 nodes))
+     [(fn [{:keys [shapes] :as state}]
+        (let [part {:shapes (show-interaction-destinations nodes (resolve-booleans (or shapes {})))
+                    :root-shape-ids (mapv #(node-runtime-id snapshot node-path %) root-ids)
+                    :flows flows
+                    :page-id page-id
+                    :presentation presentation
+                    :screen screen}]
+          (-> state
+              (dissoc :shapes)
+              (update :parts (fnil conj []) part))))])))
 
 (defn- page-settings
   "Apply legacy board settings first, then settings shared by the canvas."
@@ -127,19 +127,17 @@
     (some? (:pixel-grid-opacity presentation))
     (assoc :pixel-grid-opacity (:pixel-grid-opacity presentation))))
 
-(defn project-canvas
-  "One canvas as one Penpot page: every page version on it is a board, at the
-  place the Background's canvas layout gave it (core canvases.mjs)."
-  [snapshot components screens canvas]
-  (let [parts      (mapv (fn [{:keys [screenId presentationId]}]
-                           (let [screen (get screens screenId)]
-                             (presentation-parts snapshot
-                                                 components
-                                                 screen
-                                                 (d/seek #(= presentationId (:id %))
-                                                         (:presentations screen)))))
-                         (:boards canvas))
-        page-id    (or (uuid/parse* (:pageId canvas)) (:page-id (first parts)))
+(defn canvas-directory-entry
+  [canvas]
+  (-> (ctp/make-empty-page {:id (uuid/parse (:pageId canvas)) :name (:name canvas)})
+      (page-settings (:settings canvas))
+      (assoc :smallpen/deferred true
+             :smallpen/targets (:targets canvas)
+             :plugin-data {:smallpen {"canvas-id" (:id canvas)}})))
+
+(defn- assemble-canvas
+  [canvas parts]
+  (let [page-id    (or (uuid/parse* (:pageId canvas)) (:page-id (first parts)))
         root-shape (-> (get-in ctp/empty-page-data [:objects uuid/zero])
                        (assoc :shapes (into [] (mapcat :root-shape-ids) parts)))
         flows      (into {} (mapcat :flows) parts)
@@ -155,3 +153,27 @@
                 (cond-> {"canvas-id" (:id canvas)}
                   single (assoc "presentation-id" (get-in single [:presentation :id])
                                 "screen-id" (get-in single [:screen :id])))}))))
+
+(defn canvas-steps
+  "Build the same ordered page synchronously or in interruptible batches.
+  Prepare each board only when its first batch is requested."
+  [snapshot components screens canvas]
+  (concat
+   (mapcat (fn [{:keys [screenId presentationId]}]
+             (lazy-seq
+              (let [screen (get screens screenId)]
+                (presentation-steps snapshot components screen
+                                    (d/seek #(= presentationId (:id %))
+                                            (:presentations screen))))))
+           (:boards canvas))
+   [(fn [{:keys [parts] :as state}]
+      (let [page (assemble-canvas canvas parts)]
+        (-> state
+            (dissoc :parts)
+            (assoc-in [:pages (:id page)] page))))]))
+
+(defn project-canvas
+  [snapshot components screens canvas]
+  (let [steps (canvas-steps snapshot components screens canvas)]
+    (-> (reduce (fn [state step] (step state)) {} steps)
+        :pages vals first)))

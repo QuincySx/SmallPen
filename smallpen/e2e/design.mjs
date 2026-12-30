@@ -382,7 +382,12 @@ try {
   assert.match(restored, /data-theme="default-2"\]\s*\{[^}]*--radius-control: 18px;/);
   assert.equal(await radiusRow.locator("[data-column]").count(), 2);
   assert.equal(restored.match(/--radius-control:/g)?.length, 1);
+  // The first close collapses the expanded matrix. The second returns
+  // to Layers, where the export checks select a frame.
   await matrixAction("关闭").click();
+  assert.equal(await manager.getAttribute("data-expanded"), "false");
+  await matrixAction("关闭").click();
+  await manager.waitFor({ state: "hidden" });
   await openBoard();
   await select("Frame");
   await side.locator('button:has(use[href="#icon-add"])').last().click();

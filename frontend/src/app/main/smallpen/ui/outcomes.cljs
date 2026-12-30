@@ -23,11 +23,15 @@
 (defn get-targets
   [{:keys [pages pages-index]}]
   (vec (for [id pages
-             :let [{:keys [objects name]} (get pages-index id)]
-             root (get-in objects [uuid/zero :shapes])
-             :let [frame (get objects root)]
-             :when (and (= :frame (:type frame)) (not (:hide-in-viewer frame)))]
-         {:value (str root) :label (str name " / " (:name frame))})))
+             :let [{:keys [objects name] :as page} (get pages-index id)]
+             frame (if (:smallpen/deferred page)
+                     (:smallpen/targets page)
+                     (keep (fn [root]
+                             (let [shape (get objects root)]
+                               (when (and (= :frame (:type shape)) (not (:hide-in-viewer shape)))
+                                 (assoc shape :id root))))
+                           (get-in objects [uuid/zero :shapes])))]
+         {:value (str (:id frame)) :label (str name " / " (:name frame))})))
 
 ;; Branch numbers refer to document order, never the sorted canvas lanes.
 ;; Zero is the default destination, the other slots are in :outcomes.
@@ -172,49 +176,49 @@
           (.select el))))
     (if @adding?
       [:> add-result* {:interaction interaction :change change :cancel #(reset! adding? false)}]
-    [:div {:class (stl/css :results)}
-     (if (some? slot)
-       [:strong (tr "smallpen.preview.label")]
-       [:strong (tr "smallpen.preview.results")])
-     (for [[i {:keys [label destination]}]
-           (map-indexed vector (cons {:label (:result interaction) :destination (:destination interaction)} outcomes))
-           :when (or (nil? slot) (= slot i))]
-       [:div {:key (str i "-" label)}
-        [:input {:ref (when (= slot i) input-ref)
-                 :aria-label (tr "smallpen.preview.label")
-                 :placeholder (tr "smallpen.preview.default")
-                 :default-value (or label "")
-                 :on-key-down (fn [e]
-                                (dom/stop-propagation e)
-                                (when (= "Enter" (.-key e)) (.blur (.-target e))))
-                 :on-blur (fn [e]
-                            (let [input (.-target e)
-                                  value (str/trim (.-value input))]
-                              (cond
-                                (= value label) (set! (.-value input) value)
-                                (or (contains? labels value) (and (pos? i) (empty? value)))
-                                (do (set! (.-value input) (or label ""))
-                                    (.setCustomValidity input (tr "smallpen.preview.unique"))
-                                    (.reportValidity input)
-                                    (.setCustomValidity input ""))
-                                (pos? i) (change #(assoc-in % [:outcomes (dec i) :label] value))
-                                :else (change #(if (empty? value) (dissoc % :result) (assoc % :result value))))))}]
-        (when (seq outcomes)
-          [:button {:title (tr "labels.remove")
-                    :on-click (fn []
-                                (when (some? slot) (reset! selected-branch nil))
-                                (reset! selected-links #{})
-                                (change #(remove-branch % i)))} "×"])
-        (when (or (seq outcomes) (some? slot))
-          [:select {:value (str destination)
-                    :aria-label (tr "workspace.options.interaction-destination")
-                    :on-change (fn [e]
-                                 (let [id (uuid/parse (.. e -target -value))]
-                                   (change #(retarget % i id))))}
-           (for [{:keys [value label]} targets]
-             [:option {:key value :value value} label])])])
-     (if (some? slot)
-       [:button {:on-click (fn []
-                             (reset! selected-branch nil)
-                             (reset! selected-links #{}))} (tr "labels.close")]
-       (when-not editing? [:button {:on-click #(reset! adding? true)} "+ " (tr "smallpen.preview.add")]))])))
+      [:div {:class (stl/css :results)}
+       (if (some? slot)
+         [:strong (tr "smallpen.preview.label")]
+         [:strong (tr "smallpen.preview.results")])
+       (for [[i {:keys [label destination]}]
+             (map-indexed vector (cons {:label (:result interaction) :destination (:destination interaction)} outcomes))
+             :when (or (nil? slot) (= slot i))]
+         [:div {:key (str i "-" label)}
+          [:input {:ref (when (= slot i) input-ref)
+                   :aria-label (tr "smallpen.preview.label")
+                   :placeholder (tr "smallpen.preview.default")
+                   :default-value (or label "")
+                   :on-key-down (fn [e]
+                                  (dom/stop-propagation e)
+                                  (when (= "Enter" (.-key e)) (.blur (.-target e))))
+                   :on-blur (fn [e]
+                              (let [input (.-target e)
+                                    value (str/trim (.-value input))]
+                                (cond
+                                  (= value label) (set! (.-value input) value)
+                                  (or (contains? labels value) (and (pos? i) (empty? value)))
+                                  (do (set! (.-value input) (or label ""))
+                                      (.setCustomValidity input (tr "smallpen.preview.unique"))
+                                      (.reportValidity input)
+                                      (.setCustomValidity input ""))
+                                  (pos? i) (change #(assoc-in % [:outcomes (dec i) :label] value))
+                                  :else (change #(if (empty? value) (dissoc % :result) (assoc % :result value))))))}]
+          (when (seq outcomes)
+            [:button {:title (tr "labels.remove")
+                      :on-click (fn []
+                                  (when (some? slot) (reset! selected-branch nil))
+                                  (reset! selected-links #{})
+                                  (change #(remove-branch % i)))} "×"])
+          (when (or (seq outcomes) (some? slot))
+            [:select {:value (str destination)
+                      :aria-label (tr "workspace.options.interaction-destination")
+                      :on-change (fn [e]
+                                   (let [id (uuid/parse (.. e -target -value))]
+                                     (change #(retarget % i id))))}
+             (for [{:keys [value label]} targets]
+               [:option {:key value :value value} label])])])
+       (if (some? slot)
+         [:button {:on-click (fn []
+                               (reset! selected-branch nil)
+                               (reset! selected-links #{}))} (tr "labels.close")]
+         (when-not editing? [:button {:on-click #(reset! adding? true)} "+ " (tr "smallpen.preview.add")]))])))

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Sentinel embedded in Electron >= 41 Electron Framework binaries for the v1
 // ASAR integrity digest slot ({ used: u8, version: u8, sha256: [u8; 32] }).
@@ -57,7 +58,13 @@ export function resolveBuildTarget(
       throw new Error("Apple codesign is only available on macOS");
   }
   const rcodesign = readOption(args, "--rcodesign") ?? env.RCODESIGN ?? "rcodesign";
-  return { platform, arch, signer, rcodesign };
+  const icon = fileURLToPath(
+    new URL(
+      darwinTarget ? "../assets/SmallPen.icns" : "../assets/SmallPen.ico",
+      import.meta.url,
+    ),
+  );
+  return { platform, arch, signer, rcodesign, icon };
 }
 
 export function computeAsarIntegrityDigest(integrity) {

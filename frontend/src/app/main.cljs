@@ -134,7 +134,7 @@
     (do
       (some-> (unchecked-get options "defaultTranslations")
               (i18n/set-default-translations))
-      (mw/init!)
+      (mw/start (some? (:backend-url (smallpen/runtime-options (.-href js/location)))))
       (i18n/init)
       (cur/init-styles)
       (smallpen/init!)

@@ -51,7 +51,7 @@ export async function buildWeb({
     await mkdir(join(candidate, "bin"), { recursive: true });
     const web = join(candidate, "app", "apps", "web");
     await mkdir(web, { recursive: true });
-    for (const name of ["package.json", "bin", "src"])
+    for (const name of ["package.json", "assets", "bin", "src"])
       await cp(join(root, "apps/web", name), join(web, name), {
         recursive: true,
       });

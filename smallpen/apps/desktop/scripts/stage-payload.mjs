@@ -10,7 +10,7 @@ export async function stagePayload(smallpenRoot, resources, frontendRoot) {
   const appRoot = join(resources, "app");
   for (const [name, relative, children] of [
     ["background", "apps/background", ["package.json", "src"]],
-    ["web", "apps/web", ["package.json", "src"]],
+    ["web", "apps/web", ["package.json", "assets", "src"]],
     ["desktop", "apps/desktop", ["package.json", "bin", "src"]],
     ["core", "packages/core", ["package.json", "src"]],
     [

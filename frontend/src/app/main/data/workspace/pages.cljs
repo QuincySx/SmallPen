@@ -22,7 +22,8 @@
    [app.main.data.common :as dcm]
    [app.main.data.event :as ev]
    [app.main.data.helpers :as dsh]
-   [app.main.data.persistence :as-alias dps]
+   [app.main.data.notifications :as ntf]
+   [app.main.data.persistence :as dps]
    [app.main.data.workspace.drawing :as dwd]
    [app.main.data.workspace.fix-deleted-fonts :as fdf]
    [app.main.data.workspace.layout :as layout]
@@ -31,7 +32,10 @@
    [app.main.errors]
    [app.main.features :as features]
    [app.main.router :as rt]
+   [app.main.smallpen.backend :as backend]
+   [app.main.smallpen.projection :as projection]
    [app.main.smallpen.runtime :as smallpen]
+   [app.main.smallpen.tasks :as tasks]
    [app.main.worker :as mw]
    [app.render-wasm.shape :as wasm.shape]
    [app.util.http :as http]
@@ -66,7 +70,9 @@
   fills and images through its own path, so the SVG-era prefetch is
   skipped there."
   [state]
-  (not (features/active-feature? state "render-wasm/v1")))
+  ;; SmallPen fetches local media as visible SVG image elements mount.
+  (and (not (smallpen/enabled?))
+       (not (features/active-feature? state "render-wasm/v1"))))
 
 (defn- get-page-cache
   [state file-id page-id]
@@ -75,7 +81,7 @@
 (defn- initialize-page*
   "Second phase of page initialization, once we know the page is
   available in the state"
-  [file-id page-id]
+  [file-id page-id & [token]]
   (ptk/reify ::initialize-page*
     ptk/UpdateEvent
     (update [_ state]
@@ -105,8 +111,111 @@
                   (rx/map #(http/fetch-data-uri % false))
                   (rx/ignore)))
            (rx/empty))
-         (->> (mw/ask! {:cmd :index/initialize :page page})
+         (->> (mw/ask! (if token
+                         {:cmd :index/initialize :token token
+                          :object-count (count (:objects page))
+                          :page (select-keys page [:id :guides])}
+                         {:cmd :index/initialize :page page}))
               (rx/ignore)))))))
+
+(defn- load-deferred-pages
+  "Resolve the requested canvases before opening them or recording undo data.
+  Only install still-deferred pages. A concurrent load must never replace edits."
+  [state stream ids event]
+  (when (smallpen/enabled?)
+    (let [file-id (:current-file-id state)
+          pages   (get-in state [:files file-id :data :pages-index])
+          missing (filterv #(:smallpen/deferred (get pages %)) ids)]
+      (when (seq missing)
+        (let [query   (str/join "&" (map #(str "page-id=" %) missing))
+              opening (ptk/type? ::initialize-page event)
+              stop?   (fn [e]
+                        (or (ptk/type? :app.main.data.workspace/finalize-workspace e)
+                            (and opening (ptk/type? ::finalize-page e))))]
+          (rx/concat
+           (rx/of ::dps/force-persist)
+           (->> (dps/wait-persisted-or-error 15000)
+                (rx/mapcat (fn [_]
+                             (rx/from (backend/request (str "/v1/workspace?view=editor&encoding=rows-v1&" query)))))
+                (rx/mapcat
+                 (fn [snapshot]
+                   (->> (projection/project-pages-progressively snapshot (into #{} (map str) missing))
+                        (rx/map #(vector snapshot %)))))
+                (rx/mapcat
+                 (fn [[snapshot loaded]]
+                   (let [current @smallpen/workspace-state]
+                     (when-not (and (= (str file-id) (:file-id current) (get-in snapshot [:runtime :file]))
+                                    (= (:package-session-id current) (:packageSessionId snapshot))
+                                    (= (:revision current) (:revision snapshot))
+                                    (empty? (:projectionErrors snapshot))
+                                    (every? #(contains? loaded %) missing))
+                       (throw (ex-info "Canvas snapshot is unavailable or stale" {:file-id file-id})))
+                     (rx/of (fn [state]
+                              (reduce-kv
+                               (fn [state id page]
+                                 (dsh/update-page state file-id id
+                                                  #(if (:smallpen/deferred %)
+                                                     (assoc page :name (:name %))
+                                                     %)))
+                               state
+                               loaded))
+                            event))))
+                (rx/catch
+                 (fn [_]
+                   (let [fallback (some #(when-not (:smallpen/deferred (get pages %)) %)
+                                        (get-in state [:files file-id :data :pages]))]
+                     (rx/of (ntf/show {:content (tr "smallpen.load.projection-failed")
+                                       :level :error :type :toast :timeout 10000})
+                            (when (and opening fallback)
+                              (dcm/go-to-workspace {:file-id file-id :page-id fallback}))))))
+                (rx/take-until (rx/filter stop? stream)))))))))
+
+(defn- start-page
+  [state file-id page-id token]
+  (rx/concat
+   (rx/of (initialize-page* file-id page-id token)
+          (fdf/fix-deleted-fonts-for-page file-id page-id))
+
+   ;; Disable thumbnail generation in wasm renderer
+   (if (features/active-feature? state "render-wasm/v1")
+     (rx/empty)
+     (rx/of (dwth/watch-state-changes file-id page-id)))
+
+   (rx/of (dwl/watch-component-changes))
+   (rx/of (dwl/watch-token-changes))
+
+   (let [profile (:profile state)
+         props   (get profile :props)]
+     (when (not (:workspace-visited props))
+       (rx/of (select-frame-tool file-id page-id))))))
+
+(defn- stage-page-index
+  "Keep selection and snap queries behind the last batch. A page switch
+  cancels the producer and finalize-page discards the worker's staging area."
+  [page file-id stream retry]
+  (let [page-id (:id page)
+        token   (uuid/next)
+        stop?   #(or (ptk/type? ::finalize-page %)
+                     (ptk/type? :app.main.data.workspace/finalize-workspace %)
+                     (ptk/type? ::initialize-page %))
+        batch   (fn [entries]
+                  (fn [_]
+                    (mw/emit! {:cmd :index/stage :page-id page-id :token token
+                               :objects (into {} entries)})
+                    token))]
+    (->> (partition-all 48 (:objects page))
+         (map batch)
+         (tasks/run-steps nil)
+         (rx/map
+          (fn [_]
+            (ptk/reify ::index-staged
+              ptk/WatchEvent
+              (watch [_ state _]
+                (let [current (dsh/lookup-page state file-id page-id)]
+                  (if (identical? (:objects page) (:objects current))
+                    (start-page state file-id page-id token)
+                    (rx/of retry)))))))
+         (rx/take-until (rx/filter stop? stream)))))
 
 (defn initialize-page
   [file-id page-id]
@@ -115,30 +224,18 @@
 
   (ptk/reify ::initialize-page
     ptk/WatchEvent
-    (watch [_ state _]
-      (if (dsh/lookup-page state file-id page-id)
-        (rx/concat
-         (rx/of (initialize-page* file-id page-id)
-                (fdf/fix-deleted-fonts-for-page file-id page-id))
+    (watch [it state stream]
+      (or (load-deferred-pages state stream [page-id] it)
+          (if-let [page (dsh/lookup-page state file-id page-id)]
+            (if (and (smallpen/enabled?) (> (count (:objects page)) 256))
+              (stage-page-index page file-id stream it)
+              (start-page state file-id page-id nil))
 
-         ;; Disable thumbnail generation in wasm renderer
-         (if (features/active-feature? state "render-wasm/v1")
-           (rx/empty)
-           (rx/of (dwth/watch-state-changes file-id page-id)))
-
-         (rx/of (dwl/watch-component-changes))
-         (rx/of (dwl/watch-token-changes))
-
-         (let [profile (:profile state)
-               props   (get profile :props)]
-           (when (not (:workspace-visited props))
-             (rx/of (select-frame-tool file-id page-id)))))
-
-        ;; NOTE: this redirect is necessary for cases where user
-        ;; explicitly passes an non-existing page-id on the url
-        ;; params, so on check it we can detect that there are no data
-        ;; for the page and redirect user to an existing page
-        (rx/of (dcm/go-to-workspace :file-id file-id ::rt/replace true))))))
+            ;; NOTE: this redirect is necessary for cases where user
+            ;; explicitly passes an non-existing page-id on the url
+            ;; params, so on check it we can detect that there are no data
+            ;; for the page and redirect user to an existing page
+            (rx/of (dcm/go-to-workspace :file-id file-id ::rt/replace true)))))))
 
 (defn finalize-page
   [file-id page-id]
@@ -265,138 +362,139 @@
   [page-id]
   (ptk/reify ::duplicate-page
     ptk/WatchEvent
-    (watch [it state _]
-      (let [new-page-id        (uuid/next)
-            fdata              (dsh/lookup-file-data state)
-            pages              (get fdata :pages-index)
-            page               (get pages page-id)
+    (watch [it state stream]
+      (or (load-deferred-pages state stream [page-id] it)
+          (let [new-page-id        (uuid/next)
+                fdata              (dsh/lookup-file-data state)
+                pages              (get fdata :pages-index)
+                page               (get pages page-id)
 
-            unames             (cfh/get-used-names pages)
-            suffix-fn          (fn [copy-count]
-                                 (str/concat " "
-                                             (tr "dashboard.copy-suffix")
-                                             (when (> copy-count 1)
-                                               (str " " copy-count))))
-            base-name          (:name page)
-            name               (cfh/generate-unique-name base-name unames :suffix-fn suffix-fn)
-            objects            (update-vals (:objects page) #(dissoc % :use-for-thumbnail))
+                unames             (cfh/get-used-names pages)
+                suffix-fn          (fn [copy-count]
+                                     (str/concat " "
+                                                 (tr "dashboard.copy-suffix")
+                                                 (when (> copy-count 1)
+                                                   (str " " copy-count))))
+                base-name          (:name page)
+                name               (cfh/generate-unique-name base-name unames :suffix-fn suffix-fn)
+                objects            (update-vals (:objects page) #(dissoc % :use-for-thumbnail))
 
-            main-not-variant-ids (set (keep #(when (and (ctc/main-instance? (val %)) (not (ctc/is-variant? (val %))))
-                                               (key %)) objects))
-            ids-to-remove      (set (apply concat (map #(cfh/get-children-ids objects %) main-not-variant-ids)))
+                main-not-variant-ids (set (keep #(when (and (ctc/main-instance? (val %)) (not (ctc/is-variant? (val %))))
+                                                   (key %)) objects))
+                ids-to-remove      (set (apply concat (map #(cfh/get-children-ids objects %) main-not-variant-ids)))
 
-            add-component-copy
-            (fn [objs id shape]
-              (let [component (ctkl/get-component fdata (:component-id shape))
-                    parent-id (when (not= (:parent-id shape) uuid/zero) (:parent-id shape))
-                    [new-shape new-shapes]
-                    (ctn/make-component-instance page
-                                                 component
-                                                 fdata
-                                                 (gpt/point (:x shape) (:y shape))
-                                                 {:keep-ids? true
-                                                  :force-frame-id (:frame-id shape)
-                                                  :force-parent-id parent-id})
-                    children (into {} (map (fn [shape] [(:id shape) shape]) new-shapes))
-                    objs (assoc objs id new-shape)]
-                (merge objs children)))
+                add-component-copy
+                (fn [objs id shape]
+                  (let [component (ctkl/get-component fdata (:component-id shape))
+                        parent-id (when (not= (:parent-id shape) uuid/zero) (:parent-id shape))
+                        [new-shape new-shapes]
+                        (ctn/make-component-instance page
+                                                     component
+                                                     fdata
+                                                     (gpt/point (:x shape) (:y shape))
+                                                     {:keep-ids? true
+                                                      :force-frame-id (:frame-id shape)
+                                                      :force-parent-id parent-id})
+                        children (into {} (map (fn [shape] [(:id shape) shape]) new-shapes))
+                        objs (assoc objs id new-shape)]
+                    (merge objs children)))
 
-            ;; List of the shapes that are a variant component main
-            variant-mains    (->> objects
-                                  vals
-                                  (filter ctc/is-variant?))
+                ;; List of the shapes that are a variant component main
+                variant-mains    (->> objects
+                                      vals
+                                      (filter ctc/is-variant?))
 
-            ;; Map ids of several variants related old ids to new
-            variants-ids-map (->> variant-mains
-                                  (reduce (fn [ids-map shape]
-                                            (assoc ids-map
-                                                   (:id shape) (uuid/next)
-                                                   (:component-id shape) (uuid/next)
-                                                   (:variant-id shape) (uuid/next)))
-                                          {}))
+                ;; Map ids of several variants related old ids to new
+                variants-ids-map (->> variant-mains
+                                      (reduce (fn [ids-map shape]
+                                                (assoc ids-map
+                                                       (:id shape) (uuid/next)
+                                                       (:component-id shape) (uuid/next)
+                                                       (:variant-id shape) (uuid/next)))
+                                              {}))
 
-            update-variant-values
-            (fn [shape]
-              (let [new-shape (cond-> shape
-                                (contains? shape :component-id)
-                                (assoc :component-id (get variants-ids-map (:component-id shape)))
-                                (contains? shape :variant-id)
-                                (assoc :variant-id (get variants-ids-map (:variant-id shape))))]
-                new-shape))
+                update-variant-values
+                (fn [shape]
+                  (let [new-shape (cond-> shape
+                                    (contains? shape :component-id)
+                                    (assoc :component-id (get variants-ids-map (:component-id shape)))
+                                    (contains? shape :variant-id)
+                                    (assoc :variant-id (get variants-ids-map (:variant-id shape))))]
+                    new-shape))
 
-            add-comp
-            (fn [changes main]
-              (let [new-component-id (get variants-ids-map (:component-id main))
-                    new-variant-id   (get variants-ids-map (:variant-id main))
-                    main-instance-id (get variants-ids-map (:id main))
-                    component        (ctkl/get-component fdata (:component-id main))]
-                (pcb/add-component changes
-                                   new-component-id
-                                   (:path component)
-                                   (:name component)
-                                   []
-                                   main-instance-id
-                                   new-page-id
-                                   (:annotation component)
-                                   new-variant-id
-                                   (:variant-properties component))))
+                add-comp
+                (fn [changes main]
+                  (let [new-component-id (get variants-ids-map (:component-id main))
+                        new-variant-id   (get variants-ids-map (:variant-id main))
+                        main-instance-id (get variants-ids-map (:id main))
+                        component        (ctkl/get-component fdata (:component-id main))]
+                    (pcb/add-component changes
+                                       new-component-id
+                                       (:path component)
+                                       (:name component)
+                                       []
+                                       main-instance-id
+                                       new-page-id
+                                       (:annotation component)
+                                       new-variant-id
+                                       (:variant-properties component))))
 
-            ;; Generate the new page objects from the old page objects
-            objects
-            (reduce
-             (fn [objs [id shape]]
-               (cond
-                 ;; If it is a component main (and not a variant) we don't want to
-                 ;; copy it. We want to instanciate (copy) it
-                 (contains? main-not-variant-ids id)
-                 (add-component-copy objs id shape)
+                ;; Generate the new page objects from the old page objects
+                objects
+                (reduce
+                 (fn [objs [id shape]]
+                   (cond
+                     ;; If it is a component main (and not a variant) we don't want to
+                     ;; copy it. We want to instanciate (copy) it
+                     (contains? main-not-variant-ids id)
+                     (add-component-copy objs id shape)
 
-                 ;; If it is in the remove list, ignore it
-                 (contains? ids-to-remove id)
-                 objs
+                     ;; If it is in the remove list, ignore it
+                     (contains? ids-to-remove id)
+                     objs
 
-                 ;; If it is a variant-container or a variant component,
-                 ;; update its values to new ids
-                 (contains? variants-ids-map id)
-                 (assoc objs id (update-variant-values shape))
+                     ;; If it is a variant-container or a variant component,
+                     ;; update its values to new ids
+                     (contains? variants-ids-map id)
+                     (assoc objs id (update-variant-values shape))
 
-                 ;; In other case, simply copy it
-                 :else
-                 (assoc objs id shape)))
-             {}
-             objects)
+                     ;; In other case, simply copy it
+                     :else
+                     (assoc objs id shape)))
+                 {}
+                 objects)
 
-            ;; Remap parents and childs with the new ids generated for variants
-            objects
-            (reduce-kv
-             (fn [objs _ {:keys [id parent-id frame-id] :as shape}]
-               (assoc objs
-                      (get variants-ids-map id id)
-                      (-> shape
-                          (assoc :id (get variants-ids-map id id))
-                          (assoc :parent-id (get variants-ids-map parent-id parent-id))
-                          (assoc :frame-id (get variants-ids-map frame-id frame-id))
-                          (cond->
-                           (contains? shape :shapes)
-                            (assoc :shapes (mapv #(get variants-ids-map % %) (:shapes shape)))))))
-             {}
-             objects)
+                ;; Remap parents and childs with the new ids generated for variants
+                objects
+                (reduce-kv
+                 (fn [objs _ {:keys [id parent-id frame-id] :as shape}]
+                   (assoc objs
+                          (get variants-ids-map id id)
+                          (-> shape
+                              (assoc :id (get variants-ids-map id id))
+                              (assoc :parent-id (get variants-ids-map parent-id parent-id))
+                              (assoc :frame-id (get variants-ids-map frame-id frame-id))
+                              (cond->
+                               (contains? shape :shapes)
+                                (assoc :shapes (mapv #(get variants-ids-map % %) (:shapes shape)))))))
+                 {}
+                 objects)
 
-            page    (-> page
-                        (assoc :name name)
-                        (assoc :id new-page-id)
-                        (assoc :objects
-                               objects))
+                page    (-> page
+                            (assoc :name name)
+                            (assoc :id new-page-id)
+                            (assoc :objects
+                                   objects))
 
-            page    (if (smallpen/enabled?) (independent-page page) page)
-            changes (-> (pcb/empty-changes it)
-                        (pcb/add-page page)
-                        (pcb/with-page page)
-                        (pcb/with-objects (:objects page))
-                        ;; Create new components for each duplicated variant main
-                        (as-> changes
-                              (reduce add-comp changes variant-mains)))]
-        (rx/of (dch/commit-changes changes))))))
+                page    (if (smallpen/enabled?) (independent-page page) page)
+                changes (-> (pcb/empty-changes it)
+                            (pcb/add-page page)
+                            (pcb/with-page page)
+                            (pcb/with-objects (:objects page))
+                            ;; Create new components for each duplicated variant main
+                            (as-> changes
+                                  (reduce add-comp changes variant-mains)))]
+            (rx/of (dch/commit-changes changes)))))))
 
 (s/def ::rename-page
   (s/keys :req-un [::id ::name]))
@@ -456,28 +554,29 @@
   [id]
   (ptk/reify ::delete-page
     ptk/WatchEvent
-    (watch [it state _]
-      (let [file-id (:current-file-id state)
-            fdata   (dsh/lookup-file-data state file-id)
-            pindex  (:pages-index fdata)
-            pages   (:pages fdata)
+    (watch [it state stream]
+      (or (load-deferred-pages state stream [id] it)
+          (let [file-id (:current-file-id state)
+                fdata   (dsh/lookup-file-data state file-id)
+                pindex  (:pages-index fdata)
+                pages   (:pages fdata)
 
-            index   (d/index-of pages id)
-            page    (get pindex id)]
+                index   (d/index-of pages id)
+                page    (get pindex id)]
 
-        (if (nil? page)
-          (rx/empty)
-          (let [page    (assoc page :index index)
-                pages   (filter #(not= % id) pages)
+            (if (nil? page)
+              (rx/empty)
+              (let [page    (assoc page :index index)
+                    pages   (filter #(not= % id) pages)
 
-                changes (-> (pcb/empty-changes it)
-                            (pcb/with-library-data fdata)
-                            (delete-page-components page)
-                            (pcb/del-page page))]
+                    changes (-> (pcb/empty-changes it)
+                                (pcb/with-library-data fdata)
+                                (delete-page-components page)
+                                (pcb/del-page page))]
 
-            (rx/of (dch/commit-changes changes)
-                   (when (= id (:current-page-id state))
-                     (dcm/go-to-workspace {:page-id (first pages)})))))))))
+                (rx/of (dch/commit-changes changes)
+                       (when (= id (:current-page-id state))
+                         (dcm/go-to-workspace {:page-id (first pages)}))))))))))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;; Page selection (sitemap multi-selection)
@@ -545,37 +644,38 @@
   [ids]
   (ptk/reify ::delete-pages
     ptk/WatchEvent
-    (watch [it state _]
-      (let [file-id (:current-file-id state)
-            fdata   (dsh/lookup-file-data state file-id)
-            pindex  (:pages-index fdata)
-            pages   (:pages fdata)
+    (watch [it state stream]
+      (or (load-deferred-pages state stream ids it)
+          (let [file-id (:current-file-id state)
+                fdata   (dsh/lookup-file-data state file-id)
+                pindex  (:pages-index fdata)
+                pages   (:pages fdata)
 
-            ids     (set ids)
-            ;; A file must keep at least one page: if every page is
-            ;; selected, keep the first one in page order.
-            ids     (if (>= (count ids) (count pages))
-                      (set (rest (filter ids pages)))
-                      ids)
+                ids     (set ids)
+                ;; A file must keep at least one page: if every page is
+                ;; selected, keep the first one in page order.
+                ids     (if (>= (count ids) (count pages))
+                          (set (rest (filter ids pages)))
+                          ids)
 
-            ;; Pages to delete, in page order.
-            del-ids   (filter ids pages)
-            remaining (remove ids pages)
+                ;; Pages to delete, in page order.
+                del-ids   (filter ids pages)
+                remaining (remove ids pages)
 
-            changes (reduce
-                     (fn [changes id]
-                       (let [page (-> (get pindex id)
-                                      (assoc :index (d/index-of pages id)))]
-                         (-> changes
-                             (delete-page-components page)
-                             (pcb/del-page page))))
-                     (-> (pcb/empty-changes it)
-                         (pcb/with-library-data fdata))
-                     (reverse del-ids))]
+                changes (reduce
+                         (fn [changes id]
+                           (let [page (-> (get pindex id)
+                                          (assoc :index (d/index-of pages id)))]
+                             (-> changes
+                                 (delete-page-components page)
+                                 (pcb/del-page page))))
+                         (-> (pcb/empty-changes it)
+                             (pcb/with-library-data fdata))
+                         (reverse del-ids))]
 
-        (if (empty? del-ids)
-          (rx/empty)
-          (rx/of (dch/commit-changes changes)
-                 (clear-page-selection)
-                 (when (contains? ids (:current-page-id state))
-                   (dcm/go-to-workspace {:page-id (first remaining)}))))))))
+            (if (empty? del-ids)
+              (rx/empty)
+              (rx/of (dch/commit-changes changes)
+                     (clear-page-selection)
+                     (when (contains? ids (:current-page-id state))
+                       (dcm/go-to-workspace {:page-id (first remaining)})))))))))

@@ -8,6 +8,7 @@
     "smallpen-web": "./bin/smallpen-web.mjs"
   },
   "files": [
+    "assets",
     "bin",
     "src"
   ],

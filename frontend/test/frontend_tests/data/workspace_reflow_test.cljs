@@ -29,6 +29,30 @@
 (t/use-fixtures :each {:before wrf/reset-pending!
                        :after wrf/reset-pending!})
 
+(t/deftest worker-pending-tracks-overlap-cancellation-and-reset
+  (let [a      (uuid/next)
+        b      (uuid/next)
+        events (atom [])
+        sub    (rx/sub! (wrf/layout-worker-pending-s) #(swap! events conj %))]
+    (try
+      (wrf/start! :text-measure [a b])
+      (t/is (false? (wrf/layout-worker-pending?)))
+      (let [first-task (wrf/start! :layout-worker [a b])
+            other-task (wrf/start! :layout-worker [a])]
+        (wrf/finish! first-task)
+        (wrf/finish! first-task)
+        (t/is (wrf/layout-worker-pending?))
+        (wrf/cancel-shapes! [a])
+        (t/is (false? (wrf/layout-worker-pending?)))
+        (wrf/start! :layout-worker [b])
+        (wrf/finish! other-task)
+        (t/is (wrf/layout-worker-pending?))
+        (wrf/reset-pending!)
+        (t/is (false? (wrf/layout-worker-pending?)))
+        (t/is (= [false true false true false] @events)))
+      (finally
+        (rx/dispose! sub)))))
+
 ;; Starts the `:layout/update` pipeline on a throwaway store; its empty state
 ;; resolves every buffered update to no shapes and applies no modifiers.
 (defn- start-pipeline!

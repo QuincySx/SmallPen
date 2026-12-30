@@ -223,11 +223,22 @@
               (map (fn [{:keys [id]}] [id :check])))
         text-shapes))
 
+(defn measurement-candidates
+  "Panning and measurement acknowledgements do not change the document.
+  Check all text on edits so offscreen changes still invalidate measurements."
+  [texts previous visible pending phases]
+  (if (and visible (or (nil? previous) (identical? previous texts)))
+    (-> (into visible pending)
+        (into (keep (fn [[id phase]] (when (= :settle phase) id))) phases)
+        (->> (filter #(contains? texts %))))
+    (keys texts)))
+
 (mf/defc text-changes-renderer
   {::mf/wrap-props false}
   [props]
   (let [text-shapes      (unchecked-get props "text-shapes")
 
+        visible-ids      (unchecked-get props "visible-ids")
         prev-text-shapes (hooks/use-previous text-shapes)
 
         ;; We store in the state the texts still pending to be calculated so we can
@@ -249,12 +260,19 @@
                          (get phases id)))
 
         changed-texts
-        (mf/with-memo [text-shapes pending-update phases]
+        (mf/with-memo [text-shapes pending-update phases visible-ids]
           (let [pending-shapes (into #{} (vals pending-update))]
-            (->> (keys text-shapes)
+            (->> (measurement-candidates text-shapes prev-text-shapes visible-ids pending-shapes phases)
                  (filter (fn [id]
                            (or (contains? pending-shapes id)
-                               (text-change? id))))
+                               (and (or (nil? visible-ids)
+                                        (contains? visible-ids id)
+                                        (= :settle (get phases id))
+                                        ;; Edits and syncs must invalidate even offscreen text.
+                                        (and (some? prev-text-shapes)
+                                             (not (text-properties-equal? (get prev-text-shapes id)
+                                                                          (get text-shapes id)))))
+                                    (text-change? id)))))
                  (map (d/getf text-shapes)))))
 
         handle-update-shape
@@ -361,7 +379,9 @@
 
 (defn check-props
   [new-props old-props]
-  (and (identical? (unchecked-get new-props "objects")
+  (and (identical? (unchecked-get new-props "visible-ids")
+                   (unchecked-get old-props "visible-ids"))
+       (identical? (unchecked-get new-props "objects")
                    (unchecked-get old-props "objects"))
        (identical? (unchecked-get new-props "modifiers")
                    (unchecked-get old-props "modifiers"))
@@ -375,6 +395,7 @@
   (let [objects   (obj/get props "objects")
         edition   (obj/get props "edition")
         modifiers (obj/get props "modifiers")
+        visible   (obj/get props "visible-ids")
 
         text-shapes
         (mf/use-memo
@@ -409,17 +430,16 @@
                            (vector id (d/patch-object shape modifiers)))))
                  modifiers)))]
 
-    ;; We only need the effect to run on "mount" because the next fonts will be changed when the texts are
-    ;; edited
-    (mf/use-effect
-     (fn []
-       (let [text-nodes (->> text-shapes (vals) (mapcat #(txt/node-seq txt/is-text-node? (:content %))))
-             fonts (into #{} (keep :font-id) text-nodes)]
-         (run! fonts/ensure-loaded! fonts))))
+    (mf/with-effect [visible]
+      (let [texts (if visible (keep (d/getf text-shapes) visible) (vals text-shapes))
+            nodes (mapcat #(txt/node-seq txt/is-text-node? (:content %)) texts)
+            fonts (into #{} (keep :font-id) nodes)]
+        (run! fonts/ensure-loaded! fonts)))
 
     [:*
      (when editing-shape
        [:& viewport-text-editing {:shape editing-shape}])
 
      [:& text-modifiers-renderer {:text-shapes text-shapes-modifiers}]
-     [:& text-changes-renderer {:text-shapes text-shapes-changes}]]))
+     [:& text-changes-renderer {:text-shapes text-shapes-changes
+                                :visible-ids visible}]]))

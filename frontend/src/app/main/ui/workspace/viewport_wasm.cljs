@@ -1029,7 +1029,8 @@
 
           (when show-prototypes?
             [:> interactions/interactions*
-             {:selected selected
+             {:vbox vbox
+              :selected selected
               :page-id page-id
               :zoom zoom
               :objects objects-modified

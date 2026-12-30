@@ -59,10 +59,27 @@
   (and (not (identical? old-object new-object))
        (not= old-object new-object)))
 
+(defmethod impl/handler :index/stage
+  [{:keys [page-id token objects]}]
+  (let [key      [::staging page-id]
+        previous (get @state key)
+        base     (if (= token (:token previous)) (:objects previous) {})]
+    (swap! state assoc key {:token token :objects (into base (trim/trim-objects objects))})
+    nil))
+
 (defmethod impl/handler :index/initialize
-  [{:keys [page] :as message}]
+  [{:keys [page token object-count]}]
   (let [tpoint (ct/tpoint-ms)
-        page   (trim/trim-page page)]
+        key    [::staging (:id page)]
+        staged (get @state key)
+        page   (if token
+                 (do
+                   (when-not (and (= token (:token staged))
+                                  (= object-count (count (:objects staged))))
+                     (throw (ex-info "Incomplete page index" {:page-id (:id page)})))
+                   (assoc page :objects (:objects staged)))
+                 (trim/trim-page page))]
+    (swap! state dissoc key)
     (try
       (swap! state update :pages-index assoc (:id page) page)
       (swap! state update ::selection selection/add-page page)
@@ -76,6 +93,7 @@
 (defmethod impl/handler :index/finalize
   [{:keys [page-id]}]
   (swap! state #(-> %
+                    (dissoc [::staging page-id])
                     (update :pages-index dissoc page-id)
                     (update ::selection dissoc page-id)
                     (update ::snap dissoc page-id)))
