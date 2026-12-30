@@ -1,10 +1,8 @@
 #!/usr/bin/env node
-import { createHash } from "node:crypto";
-import { chmodSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { chmodSync, lstatSync, unlinkSync } from "node:fs";
+import { connect, createServer } from "node:net";
+import { dirname, isAbsolute } from "node:path";
+import { daemonSocketPath } from "./daemon-build.cjs";
 import { isEntryPoint } from "./lib/args.mjs";
 import { executeCli } from "./smallpen.mjs";
 
@@ -14,31 +12,86 @@ const ENV_KEYS = [
   "HOME", "TMPDIR", "XDG_CACHE_HOME", "LANG", "LC_ALL", "LC_MESSAGES", "NO_COLOR",
 ];
 
-export function daemonSocketPath(binDir = dirname(fileURLToPath(import.meta.url))) {
-  const uid = process.getuid ? process.getuid() : 0;
-  const tag = createHash("sha256").update(binDir).digest("hex").slice(0, 12);
-  return join(tmpdir(), `smallpen-cli-d-${uid}-${tag}.sock`);
+export { daemonSocketPath };
+
+let socketPath;
+let server;
+let listeningSocket;
+
+// The daemon changes cwd and environment per request. Keep execution serial
+// and arm the idle timer only when the last queued request has finished.
+export function createRequestQueue(onIdle, delay) {
+  let tail = Promise.resolve();
+  let timer;
+  function arm() {
+    timer = setTimeout(onIdle, delay);
+    timer.unref?.();
+  }
+  arm();
+  return task => {
+    clearTimeout(timer);
+    const current = tail.then(task);
+    tail = current.catch(() => {});
+    const last = tail;
+    return current.finally(() => {
+      if (tail === last) arm();
+    });
+  };
 }
 
-const socketPath = process.argv[2] || daemonSocketPath();
-let queue = Promise.resolve();
-let idleTimer;
-let server;
+function localSocket() {
+  try {
+    const entry = lstatSync(socketPath, { bigint: true });
+    if (entry.isSocket() && entry.uid === BigInt(process.getuid())) return entry;
+  } catch {}
+}
 
-function touchIdle() {
-  clearTimeout(idleTimer);
-  idleTimer = setTimeout(shutdown, IDLE_MS);
-  idleTimer.unref?.();
+function sameSocket(previous) {
+  const current = localSocket();
+  return previous && current && previous.dev === current.dev && previous.ino === current.ino;
 }
 
 function shutdown() {
-  server?.close();
-  try { rmSync(socketPath, { force: true }); } catch {}
+  // Node unlinks a Unix socket on close, even if its path was reused.
+  if (sameSocket(listeningSocket)) server.close();
   process.exit(0);
 }
 
+// Simultaneous cold invocations can each start a daemon. Let bind choose
+// the winner. Only reclaim a refused socket that still has the same owner
+// and inode. A successful probe means another process already serves it.
+function listen(recover = true) {
+  server.once("error", error => {
+    if (!recover || error.code !== "EADDRINUSE") process.exit(1);
+    const previous = localSocket();
+    if (!previous) process.exit(1);
+    const probe = connect(socketPath);
+    probe.once("connect", () => process.exit(1));
+    probe.once("error", failure => {
+      if (failure.code !== "ECONNREFUSED" || !sameSocket(previous)) process.exit(1);
+      try { unlinkSync(socketPath); } catch { process.exit(1); }
+      listen(false);
+    });
+  });
+  server.listen(socketPath);
+}
+
 async function handleRequest({ argv = [], cwd, env = {} }) {
-  const prevCwd = process.cwd();
+  // The first caller's temporary checkout may already have been removed.
+  // Never use the daemon's previous working directory to resolve a request.
+  try {
+    if (typeof cwd !== "string" || !isAbsolute(cwd)) throw new Error("Expected an absolute directory");
+    process.chdir(cwd);
+  } catch (error) {
+    return {
+      exitCode: 1, stderr: "",
+      stdout: JSON.stringify({ error: {
+        code: "invalid_working_directory", writeState: "not-applied",
+        message: "Cannot enter the caller's working directory. Retry from an existing directory.",
+        details: { cwd, reason: error.code },
+      } }) + "\n",
+    };
+  }
   const prevEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
   const stdoutChunks = [];
   const stderrChunks = [];
@@ -57,7 +110,6 @@ async function handleRequest({ argv = [], cwd, env = {} }) {
     return true;
   };
   try {
-    if (cwd) process.chdir(cwd);
     for (const key of ENV_KEYS) {
       if (env[key] === undefined) delete process.env[key];
       else process.env[key] = env[key];
@@ -75,14 +127,17 @@ async function handleRequest({ argv = [], cwd, env = {} }) {
       if (val === undefined) delete process.env[key];
       else process.env[key] = val;
     }
-    try { process.chdir(prevCwd); } catch {}
+    try { process.chdir(dirname(process.execPath)); } catch {}
   }
 }
 
 if (isEntryPoint(import.meta)) {
-  try { rmSync(socketPath, { force: true }); } catch {}
+  socketPath = process.argv[2] || daemonSocketPath();
+  // The installation may have changed while this process loaded its modules.
+  if (process.argv[3] === "--verify-build" && socketPath !== daemonSocketPath()) process.exit(1);
+  const enqueue = createRequestQueue(shutdown, IDLE_MS);
   server = createServer((socket) => {
-    touchIdle();
+    socket.on("error", () => socket.destroy());
     let buf = "";
     socket.setEncoding("utf8");
     socket.on("data", (chunk) => {
@@ -93,24 +148,20 @@ if (isEntryPoint(import.meta)) {
       buf = "";
       let req;
       try { req = JSON.parse(line); } catch { socket.end(); return; }
-      queue = queue
-        .then(() => handleRequest(req))
-        .then((res) => {
-          touchIdle();
-          socket.end(JSON.stringify(res) + "\n");
-        })
-        .catch((error) => {
-          touchIdle();
-          socket.end(JSON.stringify({ exitCode: 1, stdout: "", stderr: String(error?.stack ?? error) }) + "\n");
-        });
+      enqueue(() => handleRequest(req)).then(
+        res => socket.end(JSON.stringify(res) + "\n"),
+        error => socket.end(JSON.stringify({ exitCode: 1, stdout: "", stderr: String(error?.stack ?? error) }) + "\n"),
+      );
     });
   });
 
-  server.listen(socketPath, () => {
+  server.once("listening", () => {
+    listeningSocket = localSocket();
+    if (!listeningSocket) process.exit(1);
     try { chmodSync(socketPath, 0o600); } catch {}
-    touchIdle();
+    process.send?.("listening");
   });
-  server.on("error", () => process.exit(1));
+  listen();
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }

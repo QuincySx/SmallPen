@@ -2,6 +2,8 @@
 // OUTPUT: package-model node fields plus Token bindings
 // POS:    The decode half of the class vocabulary: slots -> node fields.
 
+import { TYPOGRAPHY_OVERRIDE_FIELDS } from "../package/validate-styles.mjs";
+import { DEFAULT_FONT_SIZE, resolveTextUnits } from "../text-units.mjs";
 import { uuidFromKey } from "./ids.mjs";
 import { alphaFromByte, resolveClass, splitClasses } from "./vocabulary.mjs";
 
@@ -9,110 +11,123 @@ export function createState() {
   return { padding: {}, margin: {}, radius: {}, text: {}, touched: new Set() };
 }
 
-function side(target, keys, payload) {
-  for (const key of keys) target[key] = payload;
-}
-
-// Writes one class into the state. Later classes overwrite earlier ones.
-function applySlot(state, slot, payload, report) {
+// Record the fields actually written by each class. A shorthand can write
+// several fields, and text-, font- and border- each address different fields.
+function applySlot(state, slot, payload, record) {
   state.touched.add(slot);
+  function set(target, ...keys) {
+    for (const key of keys) target[key] = payload;
+    record(target, keys);
+  }
+  function setStroke(target, key) {
+    // A list and the individual classes write the same color and width.
+    if (state.strokeList) record(state, ["strokeColor", "strokeWidth"], "clear");
+    delete state.strokeList;
+    target[key] = payload;
+    record(target, [key], state.strokeNone ? "disabled" : undefined);
+  }
   switch (slot) {
-    case "padding": side(state.padding, ["top", "right", "bottom", "left"], payload); break;
-    case "paddingX": side(state.padding, ["right", "left"], payload); break;
-    case "paddingY": side(state.padding, ["top", "bottom"], payload); break;
-    case "paddingTop": state.padding.top = payload; break;
-    case "paddingRight": state.padding.right = payload; break;
-    case "paddingBottom": state.padding.bottom = payload; break;
-    case "paddingLeft": state.padding.left = payload; break;
-    case "margin": side(state.margin, ["top", "right", "bottom", "left"], payload); break;
-    case "marginX": side(state.margin, ["right", "left"], payload); break;
-    case "marginY": side(state.margin, ["top", "bottom"], payload); break;
-    case "marginTop": state.margin.top = payload; break;
-    case "marginRight": state.margin.right = payload; break;
-    case "marginBottom": state.margin.bottom = payload; break;
-    case "marginLeft": state.margin.left = payload; break;
-    case "gap": state.rowGap = payload; state.columnGap = payload; break;
-    case "rowGap": state.rowGap = payload; break;
-    case "columnGap": state.columnGap = payload; break;
+    case "padding": set(state.padding, "top", "right", "bottom", "left"); break;
+    case "paddingX": set(state.padding, "right", "left"); break;
+    case "paddingY": set(state.padding, "top", "bottom"); break;
+    case "paddingTop": set(state.padding, "top"); break;
+    case "paddingRight": set(state.padding, "right"); break;
+    case "paddingBottom": set(state.padding, "bottom"); break;
+    case "paddingLeft": set(state.padding, "left"); break;
+    case "margin": set(state.margin, "top", "right", "bottom", "left"); break;
+    case "marginX": set(state.margin, "right", "left"); break;
+    case "marginY": set(state.margin, "top", "bottom"); break;
+    case "marginTop": set(state.margin, "top"); break;
+    case "marginRight": set(state.margin, "right"); break;
+    case "marginBottom": set(state.margin, "bottom"); break;
+    case "marginLeft": set(state.margin, "left"); break;
+    case "gap": set(state, "rowGap", "columnGap"); break;
     case "radius":
-      side(state.radius, ["topLeft", "topRight", "bottomRight", "bottomLeft"], payload);
+      set(state.radius, "topLeft", "topRight", "bottomRight", "bottomLeft");
       state.radius.uniform = true;
       break;
-    case "radiusTopLeft": state.radius.topLeft = payload; state.radius.uniform = false; break;
-    case "radiusTopRight": state.radius.topRight = payload; state.radius.uniform = false; break;
-    case "radiusBottomRight": state.radius.bottomRight = payload; state.radius.uniform = false; break;
-    case "radiusBottomLeft": state.radius.bottomLeft = payload; state.radius.uniform = false; break;
+    case "radiusTopLeft": set(state.radius, "topLeft"); state.radius.uniform = false; break;
+    case "radiusTopRight": set(state.radius, "topRight"); state.radius.uniform = false; break;
+    case "radiusBottomRight": set(state.radius, "bottomRight"); state.radius.uniform = false; break;
+    case "radiusBottomLeft": set(state.radius, "bottomLeft"); state.radius.uniform = false; break;
     case "svgStroke":
-      if (payload.tokenType === "color" || payload.color) state.svgStrokeColor = payload;
-      else state.svgStrokeWidth = payload;
+      set(state, payload.tokenType === "color" || payload.color ? "svgStrokeColor" : "svgStrokeWidth");
       break;
     case "border":
       if (payload.strokes) {
         // A stroke list states every stroke; it replaces the single-stroke classes.
+        if (state.strokeSides) record(state.strokeSides, Object.keys(state.strokeSides), "clear");
         for (const key of ["strokeColor", "strokeWidth", "strokeStyle", "strokeAlignment", "strokeSides", "strokeNone"]) delete state[key];
         state.strokeList = payload.strokes;
+        record(state, ["strokeColor", "strokeWidth"]);
         break;
       }
-      delete state.strokeList;
-      if (payload.tokenType === "color" || payload.color) state.strokeColor = payload;
-      else state.strokeWidth = payload;
+      setStroke(state, payload.tokenType === "color" || payload.color ? "strokeColor" : "strokeWidth");
       break;
-    case "strokeWidth": delete state.strokeList; state.strokeWidth = payload; break;
     case "stroke":
       state.strokeNone = payload === null;
-      if (payload === null) { delete state.strokeColor; delete state.strokeWidth; delete state.strokeList; }
+      if (payload === null) {
+        if (state.strokeSides) record(state.strokeSides, Object.keys(state.strokeSides), "clear");
+        record(state, ["strokeColor", "strokeWidth"], "clear");
+        delete state.strokeColor;
+        delete state.strokeWidth;
+        delete state.strokeList;
+      }
       break;
+    case "strokeWidth":
     case "strokeStyle":
     case "strokeAlignment":
-      delete state.strokeList;
-      state[slot] = payload;
+      setStroke(state, slot);
       break;
     case "strokeWidthTop":
     case "strokeWidthRight":
     case "strokeWidthBottom":
     case "strokeWidthLeft":
-      delete state.strokeList;
-      state.strokeSides = { ...(state.strokeSides ?? {}), [slot]: payload };
+      setStroke(state.strokeSides ??= {}, slot);
       break;
     case "text":
-      if (payload.tokenType === "color" || payload.color) state.textColor = payload;
-      else state.text.fontSize = payload;
+      if (payload.tokenType === "color" || payload.color) set(state, "textColor");
+      else set(state.text, "fontSize");
       break;
-    case "font":
-      if (payload.tokenType === "font-weight" || payload.weight !== undefined) {
-        state.text.fontWeight = payload.weight !== undefined ? { value: payload.weight, literal: true } : payload;
-      } else {
-        state.text.fontFamily = payload.family !== undefined ? { value: payload.family, literal: true } : payload;
-      }
+    case "font": {
+      const weight = payload.tokenType === "font-weight" || payload.weight !== undefined;
+      const literal = weight ? payload.weight : payload.family;
+      if (literal !== undefined) payload = { value: literal, literal: true };
+      set(state.text, weight ? "fontWeight" : "fontFamily");
       break;
-    case "typography": state.text.typography = payload; break;
-    case "lineHeight": state.text.lineHeight = payload; break;
+    }
+    case "typography":
+    case "lineHeight":
     // text-sm brings a line height; a leading class wins over it whatever
     // the order, as in Tailwind.
-    case "impliedLineHeight": state.text.impliedLineHeight = payload; break;
-    case "whitespace": state.text.whitespace = payload; break;
-    case "size": state.width = payload; state.height = payload; break;
-    case "right": state.right = payload; break;
-    case "bottom": state.bottom = payload; break;
-    case "inset": state.x = payload; state.y = payload; state.right = payload; state.bottom = payload; break;
-    case "insetX": state.x = payload; state.right = payload; break;
-    case "insetY": state.y = payload; state.bottom = payload; break;
-    case "letterSpacing": state.text.letterSpacing = payload; break;
+    case "impliedLineHeight":
+    case "whitespace":
+    case "letterSpacing":
     case "textAlign":
     case "fontStyle":
     case "textTransform":
     case "textDecoration":
     case "verticalAlign":
     case "textDirection":
-      state.text[slot] = payload;
+      set(state.text, slot);
       break;
-    case "blur":
-    case "backgroundBlur":
-      state[slot] = payload;
-      break;
+    case "size": set(state, "width", "height"); break;
+    case "inset": set(state, "x", "y", "right", "bottom"); break;
+    case "insetX": set(state, "x", "right"); break;
+    case "insetY": set(state, "y", "bottom"); break;
     default:
-      state[slot] = payload;
+      set(state, slot);
   }
+}
+
+function classTokens(payload) {
+  if (payload?.token) return [payload.token];
+  if (payload?.layers) return [...new Set(payload.layers.map(layer => layer.token).filter(Boolean))];
+  if (payload?.strokes) {
+    const names = payload.strokes.flatMap(stroke => [stroke.color?.token, stroke.width?.token]);
+    return [...new Set(names.filter(Boolean))];
+  }
+  return [];
 }
 
 // Reads every class of a class attribute (plus inherited sources such as
@@ -121,6 +136,9 @@ function applySlot(state, slot, payload, report) {
 export function readClasses(state, sources, tokens, report, onRaw) {
   for (const source of sources) {
     if (!source?.value) continue;
+    // An inherited class and a variant override are separate attributes.
+    const owners = new Map();
+    const bindings = new Map();
     for (const { name, start } of splitClasses(source.value)) {
       const offset = source.offset + start;
       const result = resolveClass(name, tokens);
@@ -128,10 +146,35 @@ export function readClasses(state, sources, tokens, report, onRaw) {
         report(result.error.code, result.error.message, offset, result.error);
         continue;
       }
+      if (result.warning) report(result.warning.code, result.warning.message, offset, result.warning);
       for (const [slot, payload] of result.slots) {
-        applySlot(state, slot, payload, (code, message) => report(code, message, offset));
+        const owner = { name, tokens: classTokens(payload) };
+        applySlot(state, slot, payload, (target, keys, effect) => {
+          const cleared = effect === "clear";
+          let fields = owners.get(target);
+          if (!fields && (cleared || !owner.tokens.length)) return;
+          if (!fields) owners.set(target, (fields = new Map()));
+          const winner = effect === "disabled" ? { name: "border-none", tokens: [] }
+            : cleared ? { name, tokens: [] } : owner;
+          for (const key of keys) fields.set(key, winner);
+          if (!cleared && owner.tokens.length) bindings.set(name, { offset, owner, fields, keys });
+        });
         if (payload?.literal) onRaw?.(slot, payload, offset);
       }
+    }
+    // Warn only when no side, axis or paint layer still binds the Token.
+    for (const [name, { offset, owner, fields, keys }] of bindings) {
+      const winners = keys.map(key => fields.get(key));
+      if (winners.includes(owner)) continue;
+      const remaining = new Set(winners.flatMap(winner => winner.tokens));
+      const lost = owner.tokens.filter(token => !remaining.has(token));
+      if (!lost.length) continue;
+      const classes = [...new Set(winners.map(winner => winner.name))];
+      const action = classes.length === 1 ? "overrides" : "override";
+      const labels = lost.map(token => `--${token}`).join(", ");
+      report("token_class_overridden",
+        `${classes.join(" and ")} ${action} ${name}. Remove the conflicting classes to keep ${labels} bound here.`,
+        offset, { severity: "warning" });
     }
   }
   return state;
@@ -165,8 +208,14 @@ function paint(payload, ctx, bindingField, bindings) {
     return fill;
   }
   const resolved = valueOf(payload, ctx, bindingField);
-  if (resolved?.binding) bindings[resolved.binding[0]] = resolved.binding[1];
-  const { color, opacity } = splitAlpha(typeof resolved?.value === "string" ? resolved.value : "#000000");
+  const value = typeof resolved?.value === "string" ? resolved.value : "#000000";
+  if (resolved?.binding) {
+    bindings[resolved.binding[0]] = resolved.binding[1];
+    // A binding replaces the full color, including alpha. A separate paint
+    // opacity would multiply that alpha and survive later theme changes.
+    return { color: value, type: "solid" };
+  }
+  const { color, opacity } = splitAlpha(value);
   return opacity === undefined ? { color, type: "solid" } : { color, opacity, type: "solid" };
 }
 
@@ -241,8 +290,10 @@ export function visualFields(type, state, ctx) {
       stroke[sideFields[slot]] = resolved.value;
       if (resolved.binding) bindings[slot] = resolved.binding[1];
     }
-    const anySide = Object.keys(sideFields).some((key) => stroke[sideFields[key]] > 0);
-    if (width.value > 0 || anySide) fields.strokes = [stroke];
+    // A zero-width stroke still owns its bindings, including a side whose
+    // width can become positive in another theme.
+    const anySide = Object.keys(sideFields).some((key) => stroke[sideFields[key]] > 0 || bindings[key]);
+    if (width.value > 0 || width.binding || bindings.stroke || anySide) fields.strokes = [stroke];
     else fields.strokes = [];
   } else if (state.strokeNone) {
     fields.strokes = [];
@@ -301,8 +352,7 @@ const TEXT_FIELD_BINDINGS = {
   letterSpacing: "letterSpacing",
 };
 
-export const DEFAULT_FONT_SIZE = 14;
-const round4 = (value) => Math.round(value * 10000) / 10000;
+export { DEFAULT_FONT_SIZE };
 
 export function textStyleOf(state, ctx, bindings) {
   const style = {};
@@ -310,7 +360,7 @@ export function textStyleOf(state, ctx, bindings) {
   if (text.typography) {
     const value = ctx.tokenValue(text.typography.token);
     if (value && typeof value === "object") {
-      for (const field of ["fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing"]) {
+      for (const field of TYPOGRAPHY_OVERRIDE_FIELDS) {
         if (value[field] !== undefined) style[field] = value[field];
       }
     }
@@ -327,7 +377,7 @@ export function textStyleOf(state, ctx, bindings) {
   // order, as Tailwind's leading-* beats text-sm; the rest still follows
   // the Token. Worth a look, so a warning a comment can mute.
   if (text.typography) {
-    const labels = { fontFamily: "font (font-*)", fontSize: "font size (text-*)", fontWeight: "weight (font-*)", lineHeight: "line height (leading-*)", letterSpacing: "letter spacing (tracking-*)" };
+    const labels = { fontFamily: "font (font-*)", fontSize: "font size (text-*)", fontWeight: "weight (font-*)", fontStyle: "font style (italic or not-italic)", lineHeight: "line height (leading-*)", letterSpacing: "letter spacing (tracking-*)" };
     const overridden = Object.keys(labels).filter((field) => text[field] || (field === "lineHeight" && text.impliedLineHeight));
     if (overridden.length) {
       const name = `type-${String(text.typography.token).replace(/^type-/, "")}`;
@@ -338,13 +388,15 @@ export function textStyleOf(state, ctx, bindings) {
       );
     }
   }
-  // px line heights and em letter spacing follow the final font size; the
-  // App keeps a line height as a multiple and letter spacing in px.
-  const size = style.fontSize ?? DEFAULT_FONT_SIZE;
   const lineHeight = text.lineHeight ?? text.impliedLineHeight;
-  if (lineHeight?.px !== undefined) style.lineHeight = round4(lineHeight.px / size);
-  else if (!text.lineHeight && lineHeight) style.lineHeight = lineHeight.value;
-  if (text.letterSpacing?.em !== undefined) style.letterSpacing = round4(text.letterSpacing.em * size);
+  if (!text.lineHeight && lineHeight?.value !== undefined) style.lineHeight = lineHeight.value;
+  if (lineHeight?.px !== undefined || text.letterSpacing?.em !== undefined) {
+    const units = {};
+    if (lineHeight?.px !== undefined) units.lineHeightPx = lineHeight.px;
+    if (text.letterSpacing?.em !== undefined) units.letterSpacingEm = text.letterSpacing.em;
+    resolveTextUnits(style, units, (code, message) => ctx.issue(code, message, ctx.currentElement?.offset ?? 0));
+    if (bindings.fontSize || (bindings.typography && !text.fontSize)) Object.assign(style, units);
+  }
   for (const field of ["textAlign", "fontStyle", "textTransform", "textDecoration", "verticalAlign", "textDirection"]) {
     if (text[field] !== undefined) style[field] = text[field];
   }

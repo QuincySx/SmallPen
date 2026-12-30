@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { canonicalJSON, checkOperationShape, fail, sha256Hex } from "@smallpen/core";
 import { readRegularFile, syncDirectory, writeFileDurable } from "../fs-utils.mjs";
 import { batchHistoryPath, HISTORY_CACHE_IDLE_MS } from "../history-cache.mjs";
-import { MAX_BATCH_LEDGER_BYTES, MAX_BATCH_LEDGER_ENTRIES, UNREADABLE_BATCH_LEDGER } from "./constants.mjs";
+import { BATCH_HISTORY_LIMITS, MAX_BATCH_LEDGER_BYTES, MAX_BATCH_LEDGER_ENTRIES, UNREADABLE_BATCH_LEDGER } from "./constants.mjs";
 import { cleanup } from "./journal.mjs";
 import { openPackageUnlocked } from "./lock.mjs";
 
@@ -12,6 +12,38 @@ import { openPackageUnlocked } from "./lock.mjs";
 // plain keys.
 function emptyBatchLedger() {
   return Object.create(null);
+}
+
+function unavailable(ledgerPath, batchId) {
+  fail("batch_history_unavailable",
+    "The batch history cannot be verified. The original file is preserved. Restore a valid copy before retrying.",
+    { ledgerPath, batchId, ...BATCH_HISTORY_LIMITS });
+}
+
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const identifier = value => typeof value === "string" && value.length > 0;
+const digest = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
+// Older receipts can lack timestamps, base revisions and operation hashes.
+// Optional metadata must still agree with the confirmation when present.
+function validReceipt(id, entry) {
+  if (!id || !record(entry) || !record(entry.result)) return false;
+  const { result, committedAt, baseRevision } = entry;
+  const revision = entry.revision === undefined ? result.revision : entry.revision;
+  if (!identifier(revision) || (baseRevision !== undefined && !identifier(baseRevision)) ||
+      (committedAt !== undefined && (typeof committedAt !== "string" || !Number.isFinite(Date.parse(committedAt)))) ||
+      (result.revision !== undefined && result.revision !== revision) ||
+      (result.batchId !== undefined && result.batchId !== id)) return false;
+  for (const hash of [entry.identityHash, entry.operationsHash, entry.cliIntentHash])
+    if (hash !== undefined && !digest(hash)) return false;
+  for (const ids of [result.affectedIds, result.changedFiles, result.deletedFiles])
+    if (ids !== undefined && (!Array.isArray(ids) || !ids.every(identifier))) return false;
+  const { history, inverseBatch } = result;
+  if (history !== undefined && (!record(history) || !identifier(history.status))) return false;
+  if (inverseBatch !== undefined && (!record(inverseBatch) || !identifier(inverseBatch.batchId) ||
+      !identifier(inverseBatch.baseRevision) || !Array.isArray(inverseBatch.operations) ||
+      !inverseBatch.operations.every(op => record(op) && identifier(op.type)))) return false;
+  return true;
 }
 
 async function readLedgerFile(path, { expire = true } = {}) {
@@ -34,17 +66,15 @@ async function readLedgerFile(path, { expire = true } = {}) {
     );
     return Object.assign(emptyBatchLedger(), { [UNREADABLE_BATCH_LEDGER]: { error, path } });
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    process.emitWarning(`Malformed SmallPen batch ledger retained at ${path}`, {
-      code: "SMALLPEN_BATCH_LEDGER_UNREADABLE",
-    });
-    return Object.assign(emptyBatchLedger(), { [UNREADABLE_BATCH_LEDGER]: { error: new Error("Invalid batch ledger object"), path } });
-  }
+  // Never drop a malformed batch ID and then apply it as a new operation.
+  if (!record(parsed)) unavailable(path);
+  for (const [id, entry] of Object.entries(parsed))
+    if (!validReceipt(id, entry)) unavailable(path, id);
   return Object.assign(emptyBatchLedger(), parsed);
 }
 
 // Called while the Package write lock is held.
-export async function readBatchLedger(packagePath, { migrate = true } = {}) {
+export async function readBatchLedger(packagePath, { migrate = true, recoverUnreadable = false } = {}) {
   const path = await batchHistoryPath(packagePath);
   if (migrate) {
     try { await pruneHistoryCache(path); }
@@ -52,7 +82,9 @@ export async function readBatchLedger(packagePath, { migrate = true } = {}) {
       process.emitWarning(`History cache cleanup failed: ${error.message}`, { code: "SMALLPEN_HISTORY_CACHE_UNAVAILABLE" });
     }
   }
-  return (await readLedgerFile(path)) ?? emptyBatchLedger();
+  const ledger = (await readLedgerFile(path)) ?? emptyBatchLedger();
+  if (ledger[UNREADABLE_BATCH_LEDGER] && !recoverUnreadable) unavailable(path);
+  return ledger;
 }
 
 async function moveHistoryFile(source, target) {
@@ -186,7 +218,7 @@ export async function recordedBatchReplay(ledger, batch, readRevision, options =
     return undefined;
   }
   const recorded = ledger[batchId];
-  if (!recorded || typeof recorded !== "object") return undefined;
+  const committedRevision = recorded.revision ?? recorded.result.revision;
   const operationsHash = await batchOperationsHash(batch);
   const sameBatch = recorded.identityHash === (await batchIdentityHash(batch));
   const sameCommandRetry =
@@ -201,16 +233,16 @@ export async function recordedBatchReplay(ledger, batch, readRevision, options =
       "Batch ID was already committed with a different base revision or operations",
       {
         batchId,
-        committedRevision: recorded.revision,
+        committedRevision,
         correction:
           "A batchId names one committed intent. Retrying it replays only the identical batch (same baseRevision and operations, or the same high-level command input); for any other change pick a new unique batchId.",
       },
     );
   }
   const currentRevision = await readRevision();
-  if (currentRevision === recorded.revision) {
+  if (currentRevision === committedRevision) {
     batch.operations.forEach(checkOperationShape);
-    return { ...replayBatchResult(recorded.result), alreadyApplied: true };
+    return { ...replayBatchResult(recorded.result), revision: committedRevision, alreadyApplied: true };
   }
   if (
     (sameBatch && currentRevision === batch.baseRevision) ||
@@ -221,7 +253,7 @@ export async function recordedBatchReplay(ledger, batch, readRevision, options =
     "Batch ID was already committed, and later writes changed the Package",
     {
       batchId,
-      committedRevision: recorded.revision,
+      committedRevision,
       currentRevision,
       correction:
         "Do not resend this batch. Read the Package at currentRevision, check whether the intent still holds, and build any further change against currentRevision with a new unique batchId.",

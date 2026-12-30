@@ -134,15 +134,8 @@ test("whole-page text wireframes preserve line endings and export the decoded te
 test("default exports remain text wireframes even with full output; PNG is explicitly requested", async () => {
   const { root, path } = await workspace();
   const before = await stored(path);
-  const view = await run([
-    "view",
-    path,
-    "--page",
-    "Home",
-    "--as",
-    "wireframe",
-  ]);
   for (const extra of [[], ["--full"]]) {
+    const view = await run(["view", path, "--page", "Home", "--as", "wireframe", ...extra]);
     const exported = await run(["export", path, "--page", "Home", ...extra]);
     assert.equal(exported.mimeType, "text/plain");
     assert.ok(

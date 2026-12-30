@@ -2,14 +2,14 @@
 // accepted, files with errors are rejected, --revert puts them back.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import test from "node:test";
 
-import { applyOperationBatch, openPackage, readAccepted, withPackageWriteLock } from "@smallpen/local-package";
+import { applyOperationBatch, openPackage, readAccepted, readPackageFiles, revertFiles, withPackageWriteLock } from "@smallpen/local-package";
 import { applyOperationBatchLocked } from "../packages/local-package/src/local-package/batch-apply.mjs";
 import { pageHtml, seedLegacyIds } from "./helpers/named.mjs";
 
@@ -42,6 +42,120 @@ async function copy(context) {
 }
 
 const read = (path, file) => readFile(join(path, file), "utf8");
+
+async function rollbackFixture(context) {
+  const { path, page } = await copy(context);
+  const files = ["tokens.css", "pages/Round Trip.html"];
+  const accepted = { text: new Map(), assets: new Map() };
+  for (const file of files) {
+    accepted.text.set(file, await read(path, file));
+    await writeFile(join(path, file), "edited");
+  }
+  return { path, page, files, accepted };
+}
+
+test("rollback checks all files and directories before reserving a write", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async context => {
+  const { path, page, files, accepted } = await rollbackFixture(context);
+  const directory = join(path, "pages");
+  let reservations = 0;
+  for (const [target, deleted] of [[page, false], [directory, false], [directory, true]]) {
+    if (deleted) await rm(page);
+    const inspected = await readPackageFiles(path);
+    const mode = (await stat(target)).mode & 0o777;
+    try {
+      await chmod(target, target === page ? 0o444 : 0o555);
+      await assert.rejects(revertFiles(path, accepted, files, inspected, async () => { reservations++; }),
+        { code: "package_not_writable", details: { path: files[1], reverted: [] } });
+      assert.equal(reservations, 0);
+      assert.equal(await read(path, files[0]), "edited");
+    } finally {
+      await chmod(target, mode);
+    }
+  }
+});
+
+test("rollback checks the nearest existing directory before recreating a deleted folder", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async context => {
+  const { path, accepted } = await rollbackFixture(context);
+  const file = "pages/Deleted/Page.html";
+  accepted.text.set(file, "original");
+  const inspected = await readPackageFiles(path);
+  const pages = join(path, "pages");
+  const mode = (await stat(pages)).mode & 0o777;
+  try {
+    await chmod(pages, 0o555);
+    await assert.rejects(revertFiles(path, accepted, [file], inspected),
+      { code: "package_not_writable", details: { path: file, reverted: [] } });
+  } finally {
+    await chmod(pages, mode);
+  }
+  await revertFiles(path, accepted, [file], inspected);
+  assert.equal(await read(path, file), "original");
+});
+
+test("rollback waits for the reservation and preserves writable file permissions", {
+  skip: process.platform === "win32",
+}, async context => {
+  const { path, page, files, accepted } = await rollbackFixture(context);
+  const inspected = await readPackageFiles(path);
+  await chmod(page, 0o660);
+  const error = new Error("Cannot record the request");
+  await assert.rejects(revertFiles(path, accepted, files, inspected, async () => { throw error; }), caught => caught === error);
+  for (const file of files) assert.equal(await read(path, file), "edited");
+  let count = 0;
+  await revertFiles(path, accepted, files, inspected, async () => {
+    for (const file of files) assert.equal(await read(path, file), "edited");
+    count++;
+  });
+  assert.equal(count, 1);
+  assert.equal((await stat(page)).mode & 0o777, 0o660);
+  for (const file of files) assert.equal(await read(path, file), accepted.text.get(file));
+});
+
+test("rollback rejects a non-regular target without replacing earlier files", {
+  skip: process.platform === "win32",
+}, async context => {
+  const { path, page, files, accepted } = await rollbackFixture(context);
+  await rm(page);
+  await symlink(join(path, files[0]), page);
+  await assert.rejects(revertFiles(path, accepted, files),
+    { code: "package_not_writable", details: { path: files[1], reverted: [] } });
+  assert.equal(await read(path, files[0]), "edited");
+});
+
+test("rollback reports the already restored paths when another edit arrives during the write", async context => {
+  const { path, page, files, accepted } = await rollbackFixture(context);
+  const inspected = await readPackageFiles(path);
+  await assert.rejects(revertFiles(path, accepted, files, inspected, () => writeFile(page, "another edit")),
+    { code: "stale_content", details: { path: files[1], reverted: [{ path: files[0], action: "restored" }] } });
+  assert.equal(await read(path, files[0]), accepted.text.get(files[0]));
+  assert.equal(await readFile(page, "utf8"), "another edit");
+});
+
+test("a rollback preserves an identical replacement created during reservation", async context => {
+  const { path, page, files, accepted } = await rollbackFixture(context);
+  const inspected = await readPackageFiles(path);
+  const replacement = join(path, "replacement");
+  await writeFile(replacement, "edited");
+  const identity = await stat(replacement, { bigint: true });
+  await assert.rejects(revertFiles(path, accepted, files, inspected, () => rename(replacement, page)),
+    { code: "stale_content", details: { path: files[1], reverted: [{ path: files[0], action: "restored" }] } });
+  assert.equal(await read(path, files[0]), accepted.text.get(files[0]));
+  assert.equal(await readFile(page, "utf8"), "edited");
+  assert.equal((await stat(page, { bigint: true })).ino, identity.ino);
+});
+
+test("restoring deleted siblings does not invalidate the next file in their directory", async context => {
+  const { path, accepted } = await rollbackFixture(context);
+  const files = ["pages/Deleted/A.html", "pages/Deleted/B.html"];
+  for (const file of files) accepted.text.set(file, file);
+  const restored = await revertFiles(path, accepted, files, await readPackageFiles(path));
+  assert.deepEqual(restored, files.map(path => ({ path, action: "restored" })));
+  for (const file of files) assert.equal(await read(path, file), file);
+});
 
 test("a passing check accepts the files; a later check accepts good edits and rejects broken ones", async (context) => {
   const { path } = await copy(context);

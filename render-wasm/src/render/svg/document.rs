@@ -273,8 +273,7 @@ impl SvgLayerCanvas {
     /// layer blur) matching classic SVG filter order, and returns its id.
     ///
     /// Order: transparent flood → drop shadows → SourceGraphic → inner shadows
-    /// → layer blur. Shadow blur uses canvas sigma (`radius_to_sigma`); offsets
-    /// and spread are scaled by the export scale.
+    /// → layer blur. Shadow sigma, offsets and spread scale with the export.
     ///
     /// When `blend_source_graphic` is false, the filter ends after the drop
     /// chain (used for container silhouette passes that must not re-emit
@@ -375,7 +374,7 @@ fn append_drop_shadow_primitives(
     result: &str,
     morph_spread: bool,
 ) {
-    let sigma = radius_to_sigma(shadow.blur * scale);
+    let sigma = shadow.sigma() * scale;
     // `shadow.offset` must already be in the SVG filter user space (parent of
     // the transformed leaf). Callers map local design offsets through
     // `centered_transform().map_vector` for rotated/flipped leaves.
@@ -424,7 +423,7 @@ fn append_inner_shadow_primitives(
     in2: &str,
     result: &str,
 ) {
-    let sigma = radius_to_sigma(shadow.blur * scale);
+    let sigma = shadow.sigma() * scale;
     let dx = shadow.offset.0 * scale;
     let dy = shadow.offset.1 * scale;
     let spread = shadow.spread * scale;

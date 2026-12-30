@@ -5,14 +5,17 @@ import { withDraftScope } from "@smallpen/local-package";
 import {
   COMMAND_CONTRACTS,
   commandContract,
+  expandOptionValues,
+  normalizeHelp,
   parameterExpectation,
   validateCommandArguments,
 } from "./command-contract.mjs";
 import { PUBLIC_COMMANDS, publicArgv, routeCommand } from "./command-tree.mjs";
 import { COMMAND_NAMES, printHelp } from "./help.mjs";
 import { beginArtifacts, releaseArtifacts } from "./result-files.mjs";
-import { flag, isEntryPoint, normalizeHelp } from "./lib/args.mjs";
-import { currentWriteState, printJson, resetWriteState } from "./lib/output.mjs";
+import { flag, isEntryPoint } from "./lib/args.mjs";
+import { currentWriteState, outputConfirmation, printJson, resetWriteState, writtenOutputs } from "./lib/output.mjs";
+import { observeRevision } from "./lib/check-replay.mjs";
 import { changesCommand } from "./commands/changes.mjs";
 import { checkCommand } from "./commands/check.mjs";
 import { helpCommand, schemaCommand, versionCommand } from "./commands/discovery.mjs";
@@ -35,8 +38,11 @@ const ENGINES = {
 async function main(args) {
   const routed = routeCommand(args);
   args = routed.args;
-  const globalVersion = args[0] === "--version";
-  if (args[0] === "--version") args = ["version", ...args.slice(1)];
+  // A wrapper may prepend output flags. Only the first other argument can
+  // be a version probe. Keep all remaining arguments for normal validation.
+  const index = args.findIndex(arg => arg !== "--json" && arg !== "--stdout");
+  const globalVersion = ["--version", "-v", "-V"].includes(args[index]);
+  if (globalVersion || args[index] === "version") args = ["version", ...args.toSpliced(index, 1)];
   if (args[0] === "-h") args = ["--help", ...args.slice(1)];
   args = normalizeHelp(args);
   const command = args[0];
@@ -44,6 +50,12 @@ async function main(args) {
     Object.hasOwn(COMMAND_CONTRACTS, command) ? command : "help",
     args,
   );
+  // Both help spellings must be safe to consume with a JSON parser.
+  const legacyTopic = command === "--help" && args[1] === "validate";
+  if (flag(args, "--help") && (flag(args, "--json") || legacyTopic)) {
+    const topic = command === "--help" ? args.slice(1) : [command, ...args.slice(1).filter(arg => ["--full", "--json", "--stdout"].includes(arg))];
+    return helpCommand(["help", ...topic]);
+  }
   if (!command || command === "--help") {
     printHelp(args[1]?.startsWith("-") ? undefined : args[1], {
       full: flag(args, "--full"),
@@ -88,11 +100,26 @@ async function main(args) {
   if (!routed.route) args = validateCommandArguments(command, args);
   executionArgs = args;
   const reply = await ENGINES[command](args[1], args);
-  if (reply !== undefined) printJson(reply, args);
+  const historyWarning = reply?.revision && command !== "init" && !flag(args, "--draft")
+    ? await observeRevision(args[1], reply.revision) : undefined;
+  if (reply !== undefined) {
+    const retained = flag(args, "--output") && ["view", "export", "token-export"].includes(command);
+    const temporary = !retained && writtenOutputs().length > 0;
+    printJson({
+      ...reply,
+      ...(historyWarning ? { warnings: [...(reply.warnings ?? []), historyWarning] } : {}),
+      ...(retained || temporary ? outputConfirmation() : {}),
+      ...(temporary ? { temporary: true, outputNote: "Each call creates new temporary files. Set --output for a stable destination." } : {}),
+      ...(flag(args, "--locale") && !reply.labels ? {
+        localeNote: "--locale affects translated labels only. This result has no translated labels.",
+      } : {}),
+    }, args);
+  }
 }
 
 function errorDetails(error, args) {
   let details = error instanceof SmallPenError ? error.details : {};
+  if (writtenOutputs().length) details = { ...details, written: writtenOutputs() };
   const parameters = Object.hasOwn(COMMAND_CONTRACTS, args[0])
     ? commandContract(args[0]).parameters
     : {};
@@ -156,6 +183,9 @@ function errorDetails(error, args) {
     return {
       ...details,
       nextOperations: [
+        ...(details.suggestion === "check --render" ? [{
+          argv: ["schema", "command", "check", "--json"], operation: "smallpen.schema",
+        }] : []),
         {
           argv: ["schema", "commands", "--json"],
           operation: "smallpen.schema",
@@ -169,17 +199,21 @@ function errorDetails(error, args) {
 let executionArgs = [];
 
 export async function executeCli(args) {
+  args = expandOptionValues(args);
   resetWriteState();
   process.exitCode = 0;
   executionArgs = args;
   try {
     await withDraftScope(() => main(args));
   } catch (error) {
+    if (error.code === "ELOOP")
+      error = new SmallPenError("invalid_path", "The path contains a symbolic link loop. Use a path to the actual file or directory.",
+        { path: error.path, reason: error.code });
     printJson({
       error: {
         code: error instanceof SmallPenError ? error.code : "internal_error",
         details: errorDetails(error, executionArgs),
-        writeState: currentWriteState(),
+        writeState: error?.details?.replayed ? "unchanged" : currentWriteState(),
         message: error instanceof Error ? error.message : String(error),
       },
     }, args);

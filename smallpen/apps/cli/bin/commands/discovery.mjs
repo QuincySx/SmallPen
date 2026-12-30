@@ -1,12 +1,11 @@
-import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
-import { canonicalJSON, SMALLPEN_FORMAT_CAPABILITIES, SmallPenError } from "@smallpen/core";
-import { COMMAND_CONTRACTS, commandContract, validateCommandArguments } from "../command-contract.mjs";
-import { COMMAND_GROUPS, groupDefinition, groupRoute, publicArgv } from "../command-tree.mjs";
+import { readFile } from "node:fs/promises";
+import { SmallPenError } from "@smallpen/core";
+import { contractRevision as cliContractRevision } from "../daemon-build.cjs";
+import { commandContract, validateCommandArguments } from "../command-contract.mjs";
+import { COMMAND_GROUPS, discoveryPath, groupDefinition, groupRoute } from "../command-tree.mjs";
 import { commandGuidance, helpWithInput, printHelp } from "../help.mjs";
 import { printBriefHelp } from "../help-topics.mjs";
 import { schemaTopic } from "../schema.mjs";
-import { CLI_RULES } from "../workflow.mjs";
 import { discoveryArguments, flag, integerOption } from "../lib/args.mjs";
 import { printJson } from "../lib/output.mjs";
 
@@ -21,25 +20,26 @@ export function helpCommand(args) {
     printHelp("help", { full: flag(args, "--full"), args });
     return;
   }
-  let [topic, section] = discoveryArguments("help", args);
-  // An old flat name ("help tokens") shows its grouped path's help.
-  if (topic && section === undefined && !COMMAND_GROUPS[topic] && Object.hasOwn(COMMAND_CONTRACTS, topic)) {
-    const path = publicArgv([topic]);
-    if (path.length >= 2 && COMMAND_GROUPS[path[0]]) [topic, section] = [path[0], path.slice(1).join(" ")];
-  }
+  const [requested, section] = discoveryPath(...discoveryArguments("help", args));
+  const notice = requested === "validate" ? "The validate command was removed. Use check --render." : undefined;
+  const topic = notice ? "check" : requested;
   const full = flag(args, "--full");
   const value = helpWithInput(topic, section, { full });
+  if (notice) {
+    value.usage = "smallpen check <package> --render [options]";
+    value.notes = [notice, ...value.notes];
+  }
   // A grouped action's full help is its engine's text, under its path.
   const route = topic && section && COMMAND_GROUPS[topic] && !groupDefinition(topic, section) ? groupRoute(topic, section) : undefined;
   const fullTopic = route ? route.engine : !COMMAND_GROUPS[topic] && !["workflow", "rules", "skills"].includes(topic) ? topic : undefined;
   if (flag(args, "--json"))
     printJson(
       full && fullTopic
-        ? { ...commandContract(route ? route.name : fullTopic), guidance: commandGuidance(fullTopic), ...(value.input ? { input: value.input } : {}) }
+        ? { ...commandContract(route ? route.name : fullTopic), guidance: commandGuidance(fullTopic, notice), ...(value.input ? { input: value.input } : {}) }
         : value,
       args,
     );
-  else if (full && fullTopic) printHelp(fullTopic, { full, route, input: value.input, args });
+  else if (full && fullTopic) printHelp(fullTopic, { full, route, input: value.input, args, notice });
   else printBriefHelp(topic, section, { full, value, args });
 }
 
@@ -52,37 +52,15 @@ export async function versionCommand(args, { global = false } = {}) {
   const { name, version } = await packageVersion();
   if (global && !flag(args, "--json"))
     process.stdout.write(`${name} ${version}\n`);
+  else if (flag(args, "--json")) printJson({
+    name, version,
+    contractRevision: await cliContractRevision(),
+    checkOptions: Object.values(commandContract("check").parameters).map(p => p.option).sort(),
+  }, args);
   else printJson({ name, version }, args);
 }
 
-// Changes with any file that shapes the published contract.
-async function contractRevision() {
-  const cli = [await source("../smallpen.mjs")];
-  for (const directory of ["../commands/", "../lib/"]) {
-    const url = new URL(directory, import.meta.url);
-    for (const file of (await readdir(url)).filter((name) => name.endsWith(".mjs")).sort())
-      cli.push(await readFile(new URL(file, url), "utf8"));
-  }
-  return createHash("sha256")
-    .update(
-      canonicalJSON({
-        capabilities: SMALLPEN_FORMAT_CAPABILITIES,
-        schema: await source("../schema.mjs"),
-        cli: cli.join("\n"),
-        help: await source("../help.mjs"),
-        helpTopics: await source("../help-topics.mjs"),
-        windowsArtifacts: await source("../windows-artifacts.mjs"),
-        resultFiles: await source("../result-files.mjs"),
-        commands: COMMAND_CONTRACTS,
-        commandTree: await source("../command-tree.mjs"),
-        parameters: await source("../command-contract.mjs"),
-        workflow: CLI_RULES,
-        designOutput: await source("../design-output.mjs"),
-        designText: await source("../design-text.mjs"),
-      }),
-    )
-    .digest("hex");
-}
+export { cliContractRevision };
 
 export async function schemaCommand(args) {
   if (flag(args, "--help")) {
@@ -114,6 +92,6 @@ export async function schemaCommand(args) {
       offset: integerOption(args, "--offset"),
     }),
     cliVersion,
-    contractRevision: await contractRevision(),
+    contractRevision: await cliContractRevision(),
   }, args);
 }

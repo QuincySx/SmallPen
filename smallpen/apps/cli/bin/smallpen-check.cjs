@@ -19,27 +19,28 @@ if (!Number.isFinite(major) || major < 24) {
   process.exit(1);
 }
 
-const { createHash } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const net = require("node:net");
-const os = require("node:os");
 const path = require("node:path");
 
 const args = process.argv.slice(2);
+const commandArgs = args.filter(arg => arg !== "--json" && arg !== "--stdout");
+const versionCommand = ["version", "--version", "-v", "-V"].includes(commandArgs[0]);
 const ENV_KEYS = [
   "SMALLPEN_CACHE_DIR", "SMALLPEN_HISTORY_CACHE_DIR", "SMALLPEN_FONT_CACHE_DIR",
   "HOME", "TMPDIR", "XDG_CACHE_HOME", "LANG", "LC_ALL", "LC_MESSAGES", "NO_COLOR",
 ];
-const readsStdin = args.includes("-");
+const readsStdin = args.includes("-") || args.includes("--draft=-");
 const useDaemon =
   process.platform !== "win32" &&
   process.env.SMALLPEN_NO_DAEMON !== "1" &&
   !readsStdin;
 
-function runInProcess(startDaemon) {
-  if (startDaemon && useDaemon) {
+function runInProcess(socket) {
+  // A version probe can reuse a matching service, but never starts one.
+  if (socket && !versionCommand) {
     try {
-      const child = spawn(process.execPath, [path.join(__dirname, "daemon.mjs"), socketPath()], {
+      const child = spawn(process.execPath, [path.join(__dirname, "daemon.mjs"), socket, "--verify-build"], {
         detached: true,
         stdio: "ignore",
       });
@@ -61,17 +62,21 @@ function runInProcess(startDaemon) {
     });
 }
 
-function socketPath() {
-  const uid = process.getuid ? process.getuid() : 0;
-  const tag = createHash("sha256").update(__dirname).digest("hex").slice(0, 12);
-  return path.join(os.tmpdir(), `smallpen-cli-d-${uid}-${tag}.sock`);
+let socket;
+if (useDaemon) {
+  try {
+    socket = require("./daemon-build.cjs").daemonSocketPath();
+  } catch {
+    // An incomplete installation cannot safely reuse a previous daemon.
+    // Run locally so the normal CLI loader can report any missing modules.
+  }
 }
 
-if (!useDaemon) {
-  runInProcess(false);
+if (!socket) {
+  runInProcess();
 } else {
-  const client = net.connect(socketPath());
-  let responded = false;
+  const client = net.connect(socket);
+  let dispatched = false;
   let data = "";
   client.setEncoding("utf8");
   client.on("connect", () => {
@@ -79,18 +84,35 @@ if (!useDaemon) {
     for (const key of ENV_KEYS) {
       if (process.env[key] !== undefined) env[key] = process.env[key];
     }
+    dispatched = true;
     client.write(JSON.stringify({ argv: args, cwd: process.cwd(), env }) + "\n");
   });
   client.on("data", (chunk) => { data += chunk; });
-  client.on("end", () => {
-    if (!data) { runInProcess(true); return; }
-    responded = true;
-    const res = JSON.parse(data);
+  // Both a socket error and EOF lead to close. Decide on fallback only once.
+  client.on("error", () => client.destroy());
+  client.once("close", () => {
+    if (!dispatched) return runInProcess(socket);
+    let res;
+    try {
+      res = JSON.parse(data);
+    } catch {
+      // An empty or truncated reply cannot establish whether a write ran.
+    }
+    if (!Number.isInteger(res?.exitCode) || typeof res.stdout !== "string" || typeof res.stderr !== "string") {
+      // The daemon can stop for idleness just after connect. Only an
+      // unambiguous version query can safely run again after dispatch.
+      if (versionCommand && commandArgs.length === 1 && args.indexOf("--stdout") === args.lastIndexOf("--stdout"))
+        return runInProcess();
+      process.stdout.write(JSON.stringify({ error: {
+        code: "daemon_response_lost",
+        writeState: "unknown",
+        message: "No complete CLI response. The command may have run. Inspect the package and outputs before retrying.",
+      } }) + "\n");
+      process.exitCode = 1;
+      return;
+    }
     if (res.stderr) process.stderr.write(res.stderr);
     if (res.stdout) process.stdout.write(res.stdout);
-    process.exitCode = res.exitCode ?? 0;
-  });
-  client.on("error", () => {
-    if (!responded) runInProcess(true);
+    process.exitCode = res.exitCode;
   });
 }

@@ -3,7 +3,7 @@
 // POS:    HTML element tree -> Presentation / Variant nodes. Positions and
 //         sizes that layout derives are seeds; the App's layout settles them.
 
-import { validatePaint, validateStrokes } from "../package/validate-styles.mjs";
+import { TYPOGRAPHY_OVERRIDE_FIELDS, validatePaint, validateStrokes } from "../package/validate-styles.mjs";
 import { STROKE_CAPS } from "../package/common.mjs";
 import { attributeValue } from "./html-parse.mjs";
 import { gridCells, placeGridItems } from "./grid-cells.mjs";
@@ -126,6 +126,24 @@ export function readText(element, ctx, whitespace = "normal") {
     if (out) collapsed.push({ text: out, span: run.span });
   }
   return { text, runs: collapsed };
+}
+
+export function bindTextToken(element, tokenText, ctx, node, bindings) {
+  const name = `string-${tokenText}`;
+  if (!ctx.tokenTable.has(name)) {
+    ctx.issue("unknown_token", `data-text="${tokenText}": no Token --${name}`, element.offset);
+    return;
+  }
+  // Plain text can document a binding. Inline markup suggests an edit
+  // that the string Token cannot display.
+  const markup = element.children.find(child => child.tag === "span" || child.tag === "br");
+  if (markup && !element.ignore?.includes("ignored_text_markup")) {
+    ctx.warn?.("ignored_text_markup",
+      `data-text="${tokenText}" displays only --${name}. It ignores this <${markup.tag}> and all inline text, styles and line breaks. Move styles to the <p> and edit the Token in tokens.css, or remove data-text and use plain text.`,
+      markup.offset);
+  }
+  node.text = String(ctx.tokenValue(name) ?? "");
+  bindings.text = ctx.tokenRef(name);
 }
 
 function checkAttributes(element, ctx) {
@@ -375,22 +393,16 @@ export function decodeElement(element, ctx, parent, path, name) {
     if (Object.keys(style).length) node.textStyle = style;
     // Fields written beside a type Token are this text's own (see textStyleOf).
     if (bindings.typography) {
-      const own = ["fontFamily", "fontSize", "fontWeight", "letterSpacing", "lineHeight"]
+      const own = [...TYPOGRAPHY_OVERRIDE_FIELDS]
         .filter((field) => state.text[field] || (field === "lineHeight" && state.text.impliedLineHeight));
       if (own.length) node["typography-overrides"] = own;
     }
-    const tokenText = override ? override.tokenText : attributeValue(element, "data-text");
+    const paragraph = override?.element ?? element;
+    const tokenText = attributeValue(paragraph, "data-text");
+    node.text = textInfo.text;
     if (tokenText !== undefined) {
-      const name = `string-${tokenText}`;
-      if (!ctx.tokenTable.has(name)) {
-        ctx.issue("unknown_token", `data-text="${tokenText}": no Token --${name}`, override?.offset ?? element.offset);
-        node.text = textInfo.text;
-      } else {
-        node.text = String(ctx.tokenValue(name) ?? "");
-        bindings.text = ctx.tokenRef(name);
-      }
+      bindTextToken(paragraph, tokenText, ctx, node, bindings);
     } else {
-      node.text = textInfo.text;
       const styled = textInfo.runs.some((run) => run.span);
       if (styled) node.textBlocks = textBlocksOf(textInfo.runs, ctx, node);
     }
@@ -730,6 +742,13 @@ function textBlocksOf(runs, ctx, node) {
       const entry = { text: line };
       if (run.span) {
         const state = readClasses(createState(), [{ value: attributeValue(run.span, "class") ?? "", offset: classOffset(run.span) }], ctx.tokenTable, (code, message, offset = run.span.offset, details) => ctx.issue(code, message, offset, details));
+        // Text runs store values only. Report the span's own effective
+        // classes, never Tokens inherited from the surrounding paragraph.
+        const names = [state.textColor, ...Object.values(state.text)]
+          .filter(payload => payload?.token).map(payload => `--${payload.token}`);
+        if (names.length) ctx.warn?.("static_span_token",
+          `This <span> keeps the default theme values of ${names.join(", ")} when themes change. Move the Token classes to the <p> or put these words in a separate <p>.`,
+          classOffset(run.span));
         const bindings = {};
         const style = textStyleOf(state, ctx, bindings);
         if (Object.keys(style).length) entry.textStyle = style;

@@ -202,21 +202,23 @@ export function variantLabel(set, variant) {
 // parts are ancestors in order; when several elements match, the one whose
 // path ends with exactly those parents ("Content / Heading" is Heading
 // directly in Content) wins, then the one whose whole path it is.
-export function findElement(nodes, rootId, text, where, { allowRoot = false } = {}) {
+function elementNames(nodes, rootId, allowRoot) {
   const parent = new Map();
   for (const [id, node] of Object.entries(nodes))
     for (const child of node.children ?? []) parent.set(child, id);
+  const ids = Object.keys(nodes).filter((id) => id !== rootId);
+  const hasSlashes = Object.keys(nodes).some((id) => nodes[id].name?.includes("/"));
   const chain = (id) => {
     const names = [];
-    for (let at = id; at !== undefined && at !== rootId; at = parent.get(at)) names.unshift(nodes[at]?.name);
+    for (let at = id; at !== undefined && at !== rootId; at = parent.get(at)) names.unshift(nodes[at]?.name ?? at);
     return names;
   };
   const endsWith = (names, path) =>
     names.length >= path.length && path.every((name, index) => same(names[names.length - path.length + index], name));
-  const find = (wanted) => {
+  const hierarchy = (wanted) => {
     const path = parts(wanted);
-    const all = Object.keys(nodes).filter((id) => {
-      if (id === rootId || !same(nodes[id].name, path.at(-1))) return false;
+    const all = ids.filter((id) => {
+      if (!same(nodes[id].name, path.at(-1))) return false;
       const names = chain(id).slice(0, -1);
       let index = 0;
       for (const name of names) if (index < path.length - 1 && same(name, path[index])) index += 1;
@@ -228,54 +230,65 @@ export function findElement(nodes, rootId, text, where, { allowRoot = false } = 
     const whole = direct.filter((id) => chain(id).length === path.length);
     return whole.length === 1 ? whole : direct.length ? direct : all;
   };
-  // The shortest path that finds this element alone.
-  const uniquePath = (id) => {
+  const find = (wanted) => {
+    let matches = hierarchy(wanted);
+    // A slash can belong to a name, including a parent in a full path.
+    // Keep both interpretations when they refer to different elements.
+    const withSlash = hasSlashes && String(wanted).includes("/");
+    if (withSlash) {
+      const literal = ids.filter((id) => same(nodes[id].name, wanted) || same(chain(id).join(" / "), wanted));
+      matches = [...new Set([...matches, ...literal])];
+    }
+    if (allowRoot && (!matches.length || withSlash) && same(nodes[rootId]?.name, wanted))
+      matches.push(rootId);
+    return matches;
+  };
+  const pathOf = (id, full = false) => {
     const names = chain(id);
-    for (let size = 1; size <= names.length; size += 1) {
+    if (id === rootId) names.push(nodes[id].name);
+    for (let size = full ? names.length : 1; size <= names.length; size += 1) {
       const path = names.slice(-size).join(" / ");
       const found = find(path);
       if (found.length === 1 && found[0] === id) return path;
+      if (size === names.length && found.includes(id)) {
+        // A real name ending in [n] takes priority over an ordinal. Avoid
+        // recommending a spelling that would select that other element.
+        let index = String(found.indexOf(id) + 1);
+        while (find(`${path} [${index}]`).length) index = "0" + index;
+        return `${path} [${index}]`;
+      }
     }
     return names.join(" / ");
   };
-  const { matches, one } = pickOne(find, text);
-  if (one) return one;
-  // Reads and field edits can name the root. Descendant paths keep their
-  // meaning; move and delete callers still exclude the root by default.
-  if (!matches.length && allowRoot && same(nodes[rootId]?.name, text)) return rootId;
-  // Siblings stored under one name: only a number tells them apart.
-  const siblings = matches.length > 1 && matches.every((id) => parent.get(id) === parent.get(matches[0]));
-  fail(matches.length ? "ambiguous_element" : "unknown_element",
-    matches.length
-      ? siblings
-        ? `${matches.length} elements in ${where} are named ${nodes[matches[0]].name}; pick one as "${text} [1]" and rename it`
-        : `Several elements match ${text} in ${where}; name one by its path, for example "${uniquePath(matches[0])}"`
-      : `No element ${text} in ${where}`,
-    {
-      elements: siblings
-        ? numberedNames(matches.map((id) => chain(id).join(" / ")))
-        : matches.length
-          ? matches.slice(0, 40).map(uniquePath)
-          : Object.keys(nodes).filter((id) => id !== rootId || allowRoot).slice(0, 40).map((id) => id === rootId ? nodes[id].name : chain(id).join(" / ")),
-    });
+  return { find, pathOf };
+}
+
+export function findElement(nodes, rootId, text, where, { allowRoot = false } = {}) {
+  const { find, pathOf } = elementNames(nodes, rootId, allowRoot);
+  const matches = find(text);
+  if (matches.length === 1) return matches[0];
+  if (matches.length) {
+    const elements = matches.slice(0, 40).map((id) => pathOf(id));
+    fail("ambiguous_element", `Several elements match ${text} in ${where}. Choose one, for example "${elements[0]}".`, { elements });
+  }
+  const wanted = numbered(text);
+  if (wanted) {
+    const available = find(wanted.name);
+    if (wanted.index >= 1 && wanted.index <= available.length) return available[wanted.index - 1];
+    if (available.length) fail("unknown_element",
+      `No element ${text} in ${where}. Indices start at 1 and end at ${available.length} for "${wanted.name}".`, {
+        minimum: 1, maximum: available.length, received: wanted.index,
+        elements: available.slice(0, 40).map((id) => pathOf(id)),
+      });
+  }
+  fail("unknown_element", `No element ${text} in ${where}`, {
+    elements: Object.keys(nodes).filter((id) => id !== rootId || allowRoot).slice(0, 40).map((id) => pathOf(id, true)),
+  });
 }
 
 // The shortest path that names an element on its page: "Open", or
 // "Card / Open" when another element is also named Open.
 export function elementPath(nodes, rootId, id, { full = false } = {}) {
-  const parent = new Map();
-  for (const [key, node] of Object.entries(nodes))
-    for (const child of node.children ?? []) parent.set(child, key);
-  const chain = [];
-  for (let at = id; at !== undefined && at !== rootId; at = parent.get(at)) chain.unshift(nodes[at]?.name ?? at);
-  if (full) return chain.join(" / ");
-  for (let length = 1; length <= chain.length; length += 1) {
-    const candidate = chain.slice(-length).join(" / ");
-    try {
-      if (findElement(nodes, rootId, candidate, "") === id) return candidate;
-    } catch {
-      // Still ambiguous: name one more parent.
-    }
-  }
-  return chain.join(" / ");
+  if (id === rootId) return "";
+  return elementNames(nodes, rootId, false).pathOf(id, full);
 }

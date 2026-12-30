@@ -1,7 +1,9 @@
 import { SmallPenError } from "@smallpen/core";
 import {
   COMMAND_CONTRACTS,
+  isNamedTarget,
   commandContract,
+  normalizeHelp,
   validateCommandArguments,
 } from "./command-contract.mjs";
 
@@ -24,13 +26,23 @@ export const COMMAND_GROUPS = {
   },
 };
 
+const actionPaths = new Map();
 for (const [group, { actions }] of Object.entries(COMMAND_GROUPS)) {
   for (const [name, route] of Object.entries(actions)) {
     route.name = `${group} ${name}`;
+    actionPaths.set(route.engine, [group, name]);
+    actionPaths.set(route.name, [group, name]);
     Object.defineProperty(COMMAND_CONTRACTS, route.name, {
       value: { ...COMMAND_CONTRACTS[route.engine], purpose: route.purpose },
     });
   }
+}
+
+// Help and schema also accept an old engine name or one quoted action
+// name. Execution still requires the separate public command words.
+export function discoveryPath(name, action) {
+  if (action === undefined && actionPaths.has(name)) return actionPaths.get(name);
+  return [name, action];
 }
 
 export const PUBLIC_COMMANDS = [
@@ -77,7 +89,6 @@ export function actionContract(group, actionName) {
   const route = groupRoute(group, actionName);
   return {
     ...commandContract(route.name),
-    next: ["schema", "command", ...route.name.split(" "), "--json"],
     nextOperations: [],
   };
 }
@@ -93,8 +104,8 @@ export function routeCommand(argv) {
   // A package path after the group name is not an action.
   if (!group.actions[argv[1]] && (/[/.\\]/.test(argv[1]) || argv[1].includes("://"))) return { args: argv };
   const route = matched.route ?? groupRoute(matched.group, matched.section);
-  const rest = argv.slice(matched.length);
-  if (rest.includes("--help") || rest.includes("-h"))
+  const rest = normalizeHelp([route.name, ...argv.slice(matched.length)]).slice(1);
+  if (rest.includes("--help"))
     return {
       args: ["help", ...route.name.split(" "), ...rest.filter((a) => ["--json", "--full", "--stdout"].includes(a))],
     };
@@ -102,33 +113,19 @@ export function routeCommand(argv) {
   return { route, args: [route.engine, ...validated.slice(1)] };
 }
 
-// The engine names that grouped actions replaced.
-const ALIASES = {
-  tokens: ["token", "list"],
-  "token-export": ["token", "export"],
-};
-
 export function publicArgv(argv) {
   if (!Array.isArray(argv) || !argv.length) return argv;
-  if (argv[0].includes(" ") && COMMAND_GROUPS[argv[0].split(" ")[0]])
-    return [...argv[0].split(" "), ...argv.slice(1)];
-  if (argv[0] === "schema" && argv[1] === "command" && argv[2]?.includes(" "))
-    return [...argv.slice(0, 2), ...argv[2].split(" "), ...argv.slice(3)];
-  if (COMMAND_GROUPS[argv[0]]?.actions[argv[1]]) return argv;
-  if (
-    argv[0] === "schema" &&
-    argv[1] === "command" &&
-    Object.hasOwn(COMMAND_GROUPS, argv[2]) &&
-    Object.hasOwn(COMMAND_GROUPS[argv[2]].actions, argv[3])
-  )
-    return argv;
-  if ((argv[0] === "help" && argv.length === 3) || (argv[0] === "schema" && argv[1] === "command")) {
-    const index = argv[0] === "help" ? 1 : 2;
-    const alias = ALIASES[argv[index]];
-    if (alias) return [...argv.slice(0, index), ...alias, ...argv.slice(index + 1)];
+  // Suggestions built from stored names must also survive a second parse.
+  const escaped = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (isNamedTarget(argv[i]) && argv[i + 1]?.startsWith?.("--"))
+      escaped.push(`${argv[i]}=${argv[++i]}`);
+    else escaped.push(argv[i]);
   }
-  const alias = ALIASES[argv[0]];
-  return alias ? [...alias, ...argv.slice(1)] : argv;
+  argv = escaped;
+  const index = argv[0] === "help" ? 1 : argv[0] === "schema" && argv[1] === "command" ? 2 : 0;
+  const path = actionPaths.get(argv[index]);
+  return path ? [...argv.slice(0, index), ...path, ...argv.slice(index + 1)] : argv;
 }
 
 // Rewrite only command guidance; design strings stay exact.

@@ -10,6 +10,7 @@ export {
 export { followedVariantOperations } from "./components-domain.mjs";
 export {
   applyNodeOverrides,
+  bindingValueField,
   INSTANCE_OVERRIDE_FIELDS,
   layoutProjectionDiagnostics,
   overrideTouchedGroups,
@@ -23,7 +24,7 @@ export {
   projectPrototypeInteraction,
 } from "./prototype-flow.mjs";
 export { designChanges, designChangesText } from "./design-diff.mjs";
-export { bindingTargetField } from "./internal.mjs";
+export { bindingTargetField, isTokenName } from "./internal.mjs";
 export {
   canvasLayout,
   explicitCanvases,
@@ -88,12 +89,13 @@ export {
 } from "./tokens/themes.mjs";
 export {
   decodePackageFiles,
+  packageIdFromIndex,
 } from "./html-format/package-decode.mjs";
 export {
   encodePackage,
 } from "./html-format/package-encode.mjs";
 export { checkPackageFiles, formatIssues, tokenUseCounts } from "./html-format/check.mjs";
-export { tokenTypeOfName, vocabularyReference } from "./html-format/vocabulary.mjs";
+export { TOKEN_NAME_PATTERN as CSS_TOKEN_NAME_PATTERN, tokenTypeOfName, vocabularyReference } from "./html-format/vocabulary.mjs";
 export { parseHtml } from "./html-format/html-parse.mjs";
 export { tokenCssDeclaration } from "./html-format/tokens-codec.mjs";
 export { lineHeightText } from "./html-format/node-encode.mjs";

@@ -2,6 +2,7 @@
 // OUTPUT: style slots (value plus optional Token) per class, and back
 // POS:    The one class vocabulary shared by check, decode and encode.
 
+import { validFontSize } from "../text-units.mjs";
 import {
   BLURS, COLORS, CONTAINERS, FONT_WEIGHTS, LEADING, RADIUS, SHADOWS, TEXT_SIZES, TRACKING,
   isPaletteColor, spacingSteps,
@@ -40,6 +41,24 @@ export function tokenTypeOfName(name) {
 }
 
 export const TOKEN_NAME_PATTERN = /^[a-z][a-z0-9-]*$/;
+
+// A Tailwind opacity suffix is invalid in both a class and the corresponding
+// CSS Token name, even when the slash is escaped in tokens.css.
+export function colorOpacityHint(rest, tokens, prefix) {
+  const match = /^([a-z0-9-]+)\\?\/(\d{1,3})$/.exec(rest);
+  if (!match) return undefined;
+  const percent = Number(match[2]);
+  const reason = `The /${match[2]} opacity suffix is unsupported. Token names cannot contain "/".`;
+  if (percent > 100) return `${reason} Use a color Token with alpha (#RRGGBBAA).`;
+  const [first] = tokens.get(`color-${match[1]}`)?.scopes?.values() ?? [];
+  const color = first?.value ?? COLORS[match[1]];
+  const rgb = HEX.test(color) ? normalizeHex(color).slice(0, 7) : "#2563eb";
+  const alpha = Math.round((percent / 100) * 255).toString(16).padStart(2, "0");
+  // Keep the example out of narrower class prefixes such as border-t-*.
+  const name = `alpha-${percent}-${match[1]}`;
+  const usage = prefix ? ` Use ${prefix}-${name}.` : "";
+  return `${reason} In tokens.css, define a separate color Token using each theme's RGB with alpha (#RRGGBBAA), for example \`--color-${name}: ${rgb}${alpha};\`.${usage}`;
+}
 
 // Which Token types a class prefix accepts, and the slot it writes.
 // kind: color | length | number | keyword-only.
@@ -293,6 +312,24 @@ export function formatNumber(value) {
   return String(Math.round(value * 10000) / 10000);
 }
 
+// Preserve Token values exactly. SmallPen's CSS subset accepts decimals
+// but not the exponent notation Number.toString uses outside [1e-6, 1e21).
+export function formatTokenNumber(value) {
+  const text = String(value);
+  if (!text.includes("e")) return text;
+  const [mantissa, exponent] = text.split("e");
+  const sign = mantissa.startsWith("-") ? "-" : "";
+  const digits = mantissa.slice(sign.length).replace(".", "");
+  const point = 1 + Number(exponent);
+  return point <= 0
+    ? sign + "0." + "0".repeat(-point) + digits
+    : sign + digits.padEnd(point, "0");
+}
+
+export function formatTokenLength(value) {
+  return value === 0 ? "0" : `${formatTokenNumber(value)}px`;
+}
+
 // CSS box-shadow text <-> SmallPen shadow objects.
 export function parseShadow(text) {
   const layers = [];
@@ -341,15 +378,15 @@ export function shadowLayers(value) {
   });
 }
 
-export function formatShadow(value, separator = " ") {
+export function formatShadow(value, separator = " ", length = formatLength) {
   return shadowLayers(value)
     .map((layer) =>
       [
         layer.inset ? "inset" : undefined,
-        formatLength(layer.offsetX),
-        formatLength(layer.offsetY),
-        formatLength(layer.blur),
-        formatLength(layer.spread),
+        length(layer.offsetX),
+        length(layer.offsetY),
+        length(layer.blur),
+        length(layer.spread),
         shadowColor(layer),
         layer.hidden ? "hidden" : undefined,
       ].filter(Boolean).join(separator),
@@ -714,9 +751,11 @@ function parseLiteral(kind, text) {
       const value = parseLength(text, { signed: true });
       return value === undefined ? undefined : { value };
     }
-    case "color-or-length":
+    case "color-or-length": {
       if (HEX.test(text)) return { color: normalizeHex(text) };
-      return parseLiteral(LENGTH, text);
+      const value = parseLength(text);
+      return validFontSize(value) ? { value } : undefined;
+    }
     case "blur": {
       // blur-[4px], or blur-[4px_hidden]: kept but not drawn.
       const [amount, flag, ...more] = text.trim().split(/\s+/);
@@ -890,9 +929,31 @@ function tailwindValue(prefix, rest, utility, className) {
   return undefined;
 }
 
+function matchingTokens(utility, rest, tokens) {
+  const matches = [];
+  for (const type of utility.types) {
+    const name = `${TYPE_PREFIX[type]}${rest}`;
+    if (tokens.has(name)) matches.push({ name, type });
+  }
+  return matches;
+}
+
 function resolveClassUncached(className, tokens) {
   const keyword = KEYWORDS.get(className);
-  if (keyword) return { slots: keyword.map(([slot, value]) => [slot, value]) };
+  if (keyword) {
+    const result = { slots: keyword.map(([slot, value]) => [slot, value]) };
+    // Fixed keywords retain precedence, even if a later Token has the same shorthand.
+    const prefix = tokens.size && PREFIXES_BY_LENGTH.find(name => className.startsWith(`${name}-`));
+    if (prefix) {
+      const matches = matchingTokens(PREFIX_UTILITIES.get(prefix), className.slice(prefix.length + 1), tokens);
+      if (matches.length) result.warning = {
+        code: "token_class_shadowed",
+        message: `${className} is a built-in class and ignores ${matches.map(({ name }) => `--${name}`).join(" and ")}. Rename the Token and use the new class to bind it.`,
+        severity: "warning",
+      };
+    }
+    return result;
+  }
   if (className.startsWith("-") && className.length > 1) {
     const positive = resolveClassUncached(className.slice(1), tokens);
     if (positive.error) return positive;
@@ -913,8 +974,10 @@ function resolveClassUncached(className, tokens) {
   if (pair) {
     const size = resolveClassUncached(`text-${pair[1]}`, tokens);
     if (size.error) return size;
-    if (!size.slots.some(([slot, payload]) => slot === "text" && payload && !payload.color && payload.tokenType !== "color")) {
-      return failure(`${className}: text-SIZE/LEADING takes a font size before the /`);
+    const text = size.slots.find(([slot]) => slot === "text")?.[1];
+    if (!text || text.color || text.tokenType === "color") {
+      const opacity = text && colorOpacityHint(className.slice("text-".length), tokens, "text");
+      return failure(`${className}: ${opacity ?? "text-SIZE/LEADING takes a font size before the /"}`);
     }
     const leading = resolveClassUncached(`leading-${pair[2]}`, tokens);
     if (leading.error) return { error: { ...leading.error, message: leading.error.message.replace(`leading-${pair[2]}`, className) } };
@@ -956,7 +1019,7 @@ function resolveClassUncached(className, tokens) {
         return {
           error: {
             code: "invalid_literal",
-            message: `${className}: ${literalHelp(utility.literal, prefix)}`,
+            message: `${className}: ${literalHelp(utility.literal, prefix, text, tokens)}`,
           },
         };
       }
@@ -964,11 +1027,7 @@ function resolveClassUncached(className, tokens) {
       if (unknown) return { error: { code: "unknown_token", message: `${className}: ${unknown}` } };
       return { slots: [[utility.slot, { ...literal, literal: true }]] };
     }
-    const matches = [];
-    for (const type of utility.types) {
-      const name = `${TYPE_PREFIX[type]}${rest}`;
-      if (tokens.has(name)) matches.push({ name, type });
-    }
+    const matches = matchingTokens(utility, rest, tokens);
     if (matches.length === 1) {
       return { slots: [[utility.slot, { token: matches[0].name, tokenType: matches[0].type }]] };
     }
@@ -982,6 +1041,10 @@ function resolveClassUncached(className, tokens) {
     }
     const fallback = tailwindValue(prefix, rest, utility, className);
     if (fallback) return fallback;
+    if (utility.types.includes("color")) {
+      const opacity = colorOpacityHint(rest, tokens, prefix);
+      if (opacity) return failure(`${className}: ${opacity}`);
+    }
     // rounded-full is a pill or a circle, as in Tailwind, unless a
     // --radius-full Token says otherwise.
     if (rest === "full" && utility.slot.startsWith("radius")) return { slots: [[utility.slot, { value: 9999, literal: true }]] };
@@ -1065,8 +1128,22 @@ function literalExample(kind) {
   }
 }
 
-function literalHelp(kind, prefix) {
+function literalHelp(kind, prefix, text, tokens) {
   if (!kind) return `${prefix}- takes a Token name only`;
+  if (kind === "paint") {
+    const layer = splitTop(text, ",").find(part => /^(?:linear|radial)-gradient\(.*\bvar\(/.test(part));
+    if (layer) {
+      const name = /var\(\s*--(color-[a-z0-9-]+)\s*\)/.exec(layer)?.[1];
+      const gradient = layer.startsWith("linear")
+        ? "linear-gradient(to_right,#00000000,#00000080)"
+        : "radial-gradient(#00000000,#00000080)";
+      const example = tokens.has(name)
+        ? `Use var() for a separate fill layer under a translucent gradient, for example bg-[${gradient},var(--${name})]`
+        : `Try bg-[${gradient}]`;
+      return `Gradient stops require literal hex colors. ${example}`;
+    }
+  }
+  if (kind === "color-or-length") return "expected a positive font size such as text-[16px], or a color such as text-[#123456]";
   if (kind === "blur") return `expected a length such as ${prefix}-[4px], or ${prefix}-[4px_hidden] to keep it but not draw it`;
   if (kind === "line-height") return `expected a multiple of the font size such as ${prefix}-[1.4], or px such as ${prefix}-[20px]`;
   if (kind === "letter-spacing") return `expected px such as ${prefix}-[0.5px], or em such as ${prefix}-[0.02em]`;

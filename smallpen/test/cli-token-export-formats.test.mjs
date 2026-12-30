@@ -33,6 +33,11 @@ async function project(t) {
 test("token export advertises JSON and CSS custom properties", async () => {
   const schema = await run(["schema", "command", "token", "export"]);
   assert.deepEqual(schema.parameters.tokenFormat.values, ["json", "flat", "css"]);
+  const { guidance } = await run(["help", "token", "export", "--full", "--stdout"]);
+  const { notes } = await run(["help", "token", "export"]);
+  assert.match(guidance, /color-surface/);
+  assert.match(guidance, /tokens\.css/);
+  assert.match(notes.join(" "), /output_artifact_conflict/);
 });
 
 for (const format of ["ts"]) {

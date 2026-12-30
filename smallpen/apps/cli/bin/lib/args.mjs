@@ -2,8 +2,9 @@ import { existsSync, realpathSync } from "node:fs";
 import { basename } from "node:path";
 import { SmallPenError } from "@smallpen/core";
 import {
-  COMMAND_CONTRACTS,
+  attachedTarget,
   commandContract,
+  isNamedTarget,
   numericDefault,
   validateCommandArguments,
 } from "../command-contract.mjs";
@@ -18,7 +19,7 @@ export function isEntryPoint(meta) {
 
 export function option(args, name) {
   const index = args.indexOf(name);
-  if (index === -1) return undefined;
+  if (index === -1) return isNamedTarget(name) ? args.find(arg => attachedTarget(arg) === name)?.slice(name.length + 1) : undefined;
   const value = args[index + 1];
   if (value === undefined || value.startsWith("--")) {
     throw new SmallPenError(
@@ -48,7 +49,7 @@ export function options(args, name) {
 }
 
 export function flag(args, name) {
-  return args.includes(name);
+  return args.includes(name) || (isNamedTarget(name) && args.some(arg => attachedTarget(arg) === name));
 }
 
 // Types and ranges were checked at the command boundary.
@@ -63,6 +64,11 @@ export function numberOption(args, name) {
     : Number(option(args, name));
 }
 
+// --full expands detail. An explicit page still bounds the response.
+export function fullWithoutPage(args) {
+  return flag(args, "--full") && !flag(args, "--limit") && !flag(args, "--offset");
+}
+
 export function pagination(args) {
   return {
     limit: integerOption(args, "--limit"),
@@ -74,7 +80,7 @@ export function pagination(args) {
 export function withoutOptions(args, flags, valued) {
   const out = [];
   for (let index = 0; index < args.length; index += 1) {
-    if (flags.includes(args[index])) continue;
+    if (flags.includes(args[index]) || valued.includes(attachedTarget(args[index]))) continue;
     if (valued.includes(args[index])) {
       index += 1;
       continue;
@@ -116,6 +122,7 @@ export function designArgs(args) {
   const result = [];
   for (let index = 2; index < args.length; index++) {
     if (names.has(args[index])) result.push(args[index], args[++index]);
+    else if (names.has(attachedTarget(args[index]))) result.push(args[index]);
   }
   return [...result, "--json"];
 }
@@ -134,19 +141,6 @@ export function lookPass(args) {
     for (const value of options(args, name)) out.push(name, value);
   for (const name of ["--full", "--stdout"]) if (flag(args, name)) out.push(name);
   return out;
-}
-
-// -h is --help wherever an option may stand, never an option's value.
-export function normalizeHelp(args) {
-  if (!Object.hasOwn(COMMAND_CONTRACTS, args[0])) return args;
-  args = [...args];
-  const definitions = Object.values(commandContract(args[0]).parameters);
-  for (let i = 1; i < args.length; i++) {
-    if (args[i] === "-h") args[i] = "--help";
-    const parameter = definitions.find(({ option }) => option === args[i]);
-    if (parameter && parameter.type !== "boolean") i++;
-  }
-  return args;
 }
 
 // help and schema take topic words, then options.

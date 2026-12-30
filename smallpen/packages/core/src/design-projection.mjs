@@ -15,6 +15,7 @@ import {
   resolveOverrideBindings,
   normalizedLayoutGap,
 } from "./tokens/bindings.mjs";
+import { createTokenResolver } from "./tokens/resolver.mjs";
 import { appliedTokenFields } from "./tokens/schema.mjs";
 import { mergeInstanceOverrides } from "./named-targets.mjs";
 
@@ -152,7 +153,7 @@ function textBlocksText(blocks) {
 
 // The actual Canonical value a binding writes. The touched-group helper
 // groups min/max sizes with width/height; here they are separate values.
-function bindingValueField(field) {
+export function bindingValueField(field) {
   if (["itemSpacing", "rowGap", "columnGap"].includes(field)) return "layout-gap";
   if (field.startsWith("padding")) return "layout-padding";
   if (field.startsWith("margin")) return "layout-item-margin";
@@ -472,11 +473,7 @@ function instantiateComponent(instanceValue, product, options, stack) {
   let nestedFallbackUsed = false;
   const visit = (sourceId) => {
     const source = qualifyComponentAssetReferences(
-      applyEffectiveTokenBindings(sourceNodes[sourceId], product, {
-        context: options.context,
-        foundation: options.foundation,
-        libraries: options.libraries,
-      }),
+      applyEffectiveTokenBindings(sourceNodes[sourceId], product, options),
       target.owner,
       product,
     );
@@ -589,11 +586,7 @@ function instantiateComponent(instanceValue, product, options, stack) {
       // The source values were resolved before merging the instance. Only
       // resolve the instance's own bindings again, so inherited metadata
       // cannot overwrite literal values or change the existing layout.
-      resolveOverrideBindings(root, instance.tokenBindings, product, {
-        context: options.context,
-        foundation: options.foundation,
-        libraries: options.libraries,
-      });
+      resolveOverrideBindings(root, instance.tokenBindings, product, options);
     }
     delete result[derivedId].instance;
     for (const childId of source.children) visit(childId);
@@ -608,11 +601,7 @@ function instantiateComponent(instanceValue, product, options, stack) {
   rootOverrideTouched(
     root,
     instance,
-    applyEffectiveTokenBindings(sourceNodes[match.variant.rootId], product, {
-      context: options.context,
-      foundation: options.foundation,
-      libraries: options.libraries,
-    }),
+    applyEffectiveTokenBindings(sourceNodes[match.variant.rootId], product, options),
   );
   root.sourceNodeId = match.variant.rootId;
   root.componentId = target.componentSet.id;
@@ -621,11 +610,7 @@ function instantiateComponent(instanceValue, product, options, stack) {
     result,
     { ...instance, sourceNodeId: match.variant.rootId },
     (node, bindings) =>
-      resolveOverrideBindings(node, bindings, product, {
-        context: options.context,
-        foundation: options.foundation,
-        libraries: options.libraries,
-      }),
+      resolveOverrideBindings(node, bindings, product, options),
   );
   stack.delete(componentKey);
   return {
@@ -635,7 +620,8 @@ function instantiateComponent(instanceValue, product, options, stack) {
   };
 }
 
-function projectNodes(sourceNodes, product, options) {
+function projectNodes(sourceNodes, product, settings) {
+  const options = { ...settings, resolveToken: createTokenResolver(product, settings) };
   const nodes = {};
   let fallbackUsed = false;
   const staleInstances = [];
@@ -646,11 +632,7 @@ function projectNodes(sourceNodes, product, options) {
       fallbackUsed ||= instance.fallbackUsed;
       staleInstances.push(...instance.staleInstances);
     } else {
-      nodes[node.id] = applyEffectiveTokenBindings(node, product, {
-        context: options.context,
-        foundation: options.foundation,
-        libraries: options.libraries,
-      });
+      nodes[node.id] = applyEffectiveTokenBindings(node, product, options);
     }
   }
   for (const node of Object.values(nodes)) {

@@ -41,18 +41,58 @@ function scanUntil(source, index, stops, issues) {
   return index;
 }
 
-function findQuote(source, start) {
+// The scanner and decoder must consume the same characters. A newline
+// can terminate a hex escape or continue a string after a backslash.
+const CSS_ESCAPE = /\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\r\f])?|\r\n|[\n\r\f]|(.))/suy;
+
+function decodedEscape(hex, character) {
+  if (!hex) return character ?? "";
+  const code = Number.parseInt(hex, 16);
+  if (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return "\ufffd";
+  return String.fromCodePoint(code);
+}
+
+function findQuote(source, start, parts) {
   const quote = source[start];
+  let from = start + 1;
   for (let index = start + 1; index < source.length; index += 1) {
-    if (source[index] === "\\") { index += 1; continue; }
-    if (source[index] === quote) return index;
-    if (source[index] === "\n") return -1;
+    if (source[index] === "\\") {
+      CSS_ESCAPE.lastIndex = index;
+      const match = CSS_ESCAPE.exec(source);
+      if (!match) return -1;
+      parts?.push(source.slice(from, index), decodedEscape(match[1], match[2]));
+      from = CSS_ESCAPE.lastIndex;
+      index = from - 1;
+      continue;
+    }
+    if (source[index] === quote) {
+      parts?.push(source.slice(from, index));
+      return index;
+    }
+    if (source[index] === "\n" || source[index] === "\r" || source[index] === "\f") return -1;
   }
   return -1;
 }
 
 function stripComments(text) {
-  return text.replace(/\/\*[\s\S]*?\*\//g, " ");
+  if (!text.includes("/*")) return text;
+  let result = "";
+  let start = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] === '"' || text[index] === "'") {
+      const close = findQuote(text, index);
+      if (close === -1) break;
+      index = close;
+    } else if (text.startsWith("/*", index)) {
+      const end = text.indexOf("*/", index + 2);
+      if (end === -1) break;
+      // Keep the original offsets for diagnostics after a comment.
+      result += text.slice(start, index) + " ".repeat(end + 2 - index);
+      start = end + 2;
+      index = end + 1;
+    }
+  }
+  return result + text.slice(start);
 }
 
 const ROOT_SELECTOR = /^:root$/;
@@ -110,11 +150,11 @@ export function parseTokensCss(source) {
       const name = source.slice(nameStart, colon).trim();
       const valueStart = colon + 1;
       const valueEnd = scanUntil(source, valueStart, ";}", issues);
-      const rawValue = source.slice(valueStart, valueEnd);
+      const rawValue = stripComments(source.slice(valueStart, valueEnd));
       const leading = rawValue.length - rawValue.trimStart().length;
       declarations.push({
         name,
-        value: stripComments(rawValue).trim(),
+        value: rawValue.trim(),
         offset: nameStart,
         valueOffset: valueStart + leading,
       });
@@ -178,12 +218,14 @@ export function splitCssValue(value, separator = " ") {
 export function unquoteCss(value) {
   const trimmed = value.trim();
   const quote = trimmed[0];
-  if ((quote === '"' || quote === "'") && trimmed.at(-1) === quote && trimmed.length >= 2) {
-    return trimmed.slice(1, -1).replace(/\\(?:a ?|(.))/g, (_, char) => char ?? "\n");
-  }
-  return undefined;
+  if (quote !== '"' && quote !== "'") return undefined;
+  const parts = [];
+  return findQuote(trimmed, 0, parts) === trimmed.length - 1 ? parts.join("") : undefined;
 }
 
 export function quoteCss(text) {
-  return `"${String(text).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\a ")}"`;
+  // The trailing space ends the escape even when a hex digit follows.
+  const escaped = String(text).replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+    .replace(/[\n\r\f]/g, char => `\\${char.charCodeAt(0).toString(16)} `);
+  return `"${escaped}"`;
 }

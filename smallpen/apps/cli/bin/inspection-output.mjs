@@ -1,5 +1,6 @@
 import {
   appliedTokenFields,
+  bindingValueField,
   listTokenThemes,
   resolveEffectiveToken,
   tokenLibraryOf,
@@ -137,7 +138,7 @@ export function inspectionReport(
           element: target === raw.id ? source?.name ?? "component element"
             : variant?.nodes?.[path]?.name ?? projection.nodes[target]?.name ?? "component element",
           field,
-          value: readableOverride(field, value),
+          value: readableOverride(field, value, projection.nodes[target]),
         };
         // The instance summary includes edits inside it. A field's source
         // depends only on overrides that target that exact projected node.
@@ -175,7 +176,7 @@ export function inspectionReport(
           const item = {
             element: source.name,
             field: name,
-            value: readableOverride(name, changed),
+            value: readableOverride(name, changed, raw),
           };
           overrides.push(item);
           fieldOverrides.push(item);
@@ -200,12 +201,14 @@ export function inspectionReport(
       context: design.selection.context ?? {},
       traceSources: true,
     });
-    if (!resolution)
+    if (!resolution) {
+      const token = ownerToken(ownerOf(reference.packageId), reference.assetId);
       return {
         status: "unknown",
-        path: "unknown Token",
-        reason: "token_value_unavailable",
+        path: token?.path ?? "unknown Token",
+        reason: token?.filePath === "tokens.css" ? "missing_theme_value" : "token_value_unavailable",
       };
+    }
     const owner = ownerOf(resolution.sourcePackageId);
     const library = tokenLibraryOf(owner);
     const set = library?.sets.find((candidate) =>
@@ -291,7 +294,7 @@ export function inspectionReport(
         (keys.includes(item.field) ||
           (/^fill\d*$/.test(name) && item.field === "fills") ||
           (/^stroke\d*$/.test(name) && item.field === "strokes") ||
-          (name === "gap" && item.field === "layout-gap") ||
+          (["gap", "rowGap", "columnGap"].includes(name) && item.field === "layout-gap") ||
           (name.startsWith("padding") && item.field === "layout-padding") ||
           (name.startsWith("margin") && item.field === "layout-item-margin") ||
           (name.startsWith("radius") && item.field === "cornerRadius") ||
@@ -319,15 +322,21 @@ export function inspectionReport(
   );
   // Override values by name: Token bindings as Token names, links as the
   // pages they open.
-  const readableOverride = (field, value) => {
+  const readableOverride = (field, value, projected) => {
     if (field === "tokenBindings" && value && typeof value === "object")
       return Object.fromEntries(Object.entries(value).map(([name, reference]) =>
         [name, reference && typeof reference === "object" ? token(reference).path : reference]));
     if (field === "interactions" && Array.isArray(value)) return value.map(interactionRule);
+    // Stored overrides carry the default theme's fallback. The projection
+    // already applied the selected Tokens, including merged paint layers.
+    if (projected && Object.hasOwn(projected, field)) {
+      const bindings = { ...appliedTokenFields(projected.appliedTokens), ...projected.tokenBindings };
+      if (Object.entries(bindings).some(([key, ref]) => ref && bindingValueField(key) === field))
+        return projected[field];
+    }
     return value;
   };
-  const interactionRule = (rule) => {
-    const destination = rule.destination ?? rule.target;
+  const destinationName = destination => {
     const location =
       typeof destination === "string"
         ? workspace.product.runtime.reverseNodes?.[destination]
@@ -336,21 +345,20 @@ export function inspectionReport(
     const presentation = screen?.presentations.find(
       (candidate) => candidate.id === location.presentationId,
     );
+    return screen
+      ? { page: screen.name, ...(presentation ? { platform: presentation.platform ?? presentation.name } : {}) }
+      : { status: "unknown", reason: "destination_name_unavailable" };
+  };
+  const interactionRule = (rule) => {
+    const destination = rule.destination ?? rule.target;
     return {
       on: rule["event-type"] ?? rule.trigger ?? "unspecified",
       action: rule["action-type"] ?? rule.type ?? rule.action ?? "unspecified",
-      ...(destination
-        ? {
-            destination: screen
-              ? {
-                  page: screen.name,
-                  ...(presentation
-                    ? { platform: presentation.platform ?? presentation.name }
-                    : {}),
-                }
-              : { status: "unknown", reason: "destination_name_unavailable" },
-          }
-        : {}),
+      ...(destination ? { destination: destinationName(destination) } : {}),
+      ...(rule.result ? { result: rule.result } : {}),
+      ...(rule.outcomes?.length ? {
+        outcomes: rule.outcomes.map(({ label, destination }) => ({ label, destination: destinationName(destination) })),
+      } : {}),
       ...(rule.url ? { url: rule.url } : {}),
       ...(rule.delay !== undefined ? { delay: rule.delay } : {}),
       ...(rule["overlay-pos-type"] ? { position: rule["overlay-pos-type"] === "manual" ? `manual ${rule["overlay-position"]?.x ?? 0}px ${rule["overlay-position"]?.y ?? 0}px` : rule["overlay-pos-type"] } : {}),
@@ -441,6 +449,14 @@ export function inspectionReport(
         raw,
         ...children.map((child) => projection.nodes[child.id]),
       ].some((item) => item.rotation || item.flipX || item.flipY);
+      // Wrapped flex uses both declared gaps, even when the current viewport
+      // fits on one line. Keep fields.gap as the main-axis shorthand.
+      if (raw.layout === "grid" || (raw.layout === "flex" && layout.wrap !== "nowrap")) {
+        layout.rowGap = raw["layout-gap"]?.["row-gap"] ?? 0;
+        layout.columnGap = raw["layout-gap"]?.["column-gap"] ?? 0;
+        add("rowGap", layout.rowGap, ["itemSpacing"], 0);
+        add("columnGap", layout.columnGap, ["itemSpacing"], 0);
+      }
       if (raw.layout === "grid") {
         // Tracks and cells, as the HTML writes them.
         const track = (entry) => entry.type === "auto" ? "auto"
@@ -450,11 +466,6 @@ export function inspectionReport(
         layout.columns = (raw["layout-grid-columns"] ?? []).map(track);
         layout.rows = (raw["layout-grid-rows"] ?? []).map(track);
         layout.justifyItems = raw["layout-justify-items"] ?? "start";
-        layout.rowGap = raw["layout-gap"]?.["row-gap"] ?? 0;
-        layout.columnGap = raw["layout-gap"]?.["column-gap"] ?? 0;
-        // Each gap with the Token it follows, as a flex gap shows it.
-        add("rowGap", layout.rowGap, ["itemSpacing"], 0);
-        add("columnGap", layout.columnGap, ["itemSpacing"], 0);
         delete layout.direction;
         delete layout.wrap;
       }
@@ -642,7 +653,7 @@ export function inspectionReport(
       });
   for (const node of nodes)
     for (const [name, value] of Object.entries(node.fields))
-      if (value.kind === "unknown" || value.token?.status === "unknown")
+      if (value.kind === "unknown" || (value.token?.status === "unknown" && value.token.reason !== "missing_theme_value"))
         issues.push({
           ref: node.ref,
           nodeId: node.nodeId,

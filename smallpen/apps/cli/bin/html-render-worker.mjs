@@ -2,13 +2,14 @@
 // OUTPUT: PNG, native geometry, full specification, wireframe and evidence
 // POS:    Single-page headless worker; terminated before the next page starts
 import { parentPort, workerData as workspace } from "node:worker_threads";
-import { componentLookup, localWireframe, resolveDesignLayout } from "./design-output.mjs";
+import { componentLookup, localWireframe, resolveDesignLayout, validateDesign } from "./design-output.mjs";
 import { inspectionReport, inspectionText } from "./inspection-output.mjs";
 
 parentPort.once("message", async job => {
   try {
     const design = await resolveDesignLayout(workspace, job.design,
       { raster: true, scale: job.scale, forExport: true });
+    design.validation = await validateDesign(workspace, design);
     const report = inspectionReport(workspace, design, {
       components: componentLookup(workspace), stored: job.stored, full: true,
     });

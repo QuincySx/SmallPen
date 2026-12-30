@@ -129,6 +129,21 @@ test(
   },
 );
 
+test("version is readable even when the artifact tree is unsafe", { skip: process.platform === "win32" }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "smallpen-version-probe-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { TMPDIR: root, TEMP: root, TMP: root };
+  const original = (await run(["version", "--json"], root, env)).value;
+  const outside = join(root, "outside");
+  await mkdir(outside);
+  await symlink(outside, join(root, `smallpen-cli-${process.getuid()}`));
+  for (const probe of ["version", "--version", "-V", "-v"]) {
+    const result = await run([probe, "--json"], root, env);
+    assert.deepEqual(result.value, original);
+  }
+  assert.deepEqual(await readdir(outside), []);
+});
+
 test("large layout text is searchable as exact LF text", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "smallpen-text-files-"));
   t.after(() => rm(root, { recursive: true, force: true }));

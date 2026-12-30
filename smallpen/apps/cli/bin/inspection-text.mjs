@@ -2,6 +2,7 @@
 
 import { lineHeightText } from "@smallpen/core";
 import { alphaText } from "./lib/design-helpers.mjs";
+import { textExcerpt } from "./lib/text.mjs";
 
 const number = (value) =>
   Number.isFinite(value) ? String(Math.round(value * 100) / 100) : "?";
@@ -56,8 +57,11 @@ export function animationText(animation) {
 
 // A declared link as one line: "click → navigate Habits / Detail (desktop) · slide in left 300ms".
 function interactionLine(rule) {
-  const to = rule.destination?.page ? `${rule.destination.page}${rule.destination.platform ? ` (${rule.destination.platform})` : ""}` : rule.url ?? "";
+  const target = destination => `${destination.page ?? "unknown"}${destination.platform ? ` (${destination.platform})` : ""}`;
+  const to = rule.destination ? target(rule.destination) : rule.url ?? "";
   const options = [
+    rule.result && `result: ${rule.result}`,
+    ...(rule.outcomes ?? []).map(outcome => `result: ${outcome.label}=${target(outcome.destination)}`),
     rule.position && `position ${rule.position}`,
     rule.relativeTo && `relative to ${rule.relativeTo}`,
     rule.closeOutside && "close outside",
@@ -124,6 +128,15 @@ function fieldText(field) {
   return `${value} · ${field.kind}${field.kind === "unknown" ? ` (${field.reason})` : ""}`;
 }
 
+function gapText({ layout, fields }) {
+  if (layout.type === "grid" || (fields.rowGap && fields.columnGap)) {
+    const row = fields.rowGap ? fieldText(fields.rowGap) : layout.rowGap;
+    const column = fields.columnGap ? fieldText(fields.columnGap) : layout.columnGap;
+    return `gap row ${row} column ${column}`;
+  }
+  return `gap=${fieldText(fields.gap)}`;
+}
+
 // One line of what an element looks like, for writing its code: every
 // fill and stroke layer, radius, shadow, blur, opacity and text style, each
 // with the Token it follows.
@@ -143,15 +156,16 @@ function styleLine(fields) {
       : `radius ${corners.map(shown).join(" / ")}`);
   }
   // Text style as the CSS font shorthand: 600 15px/1.2 "Source Sans Pro".
-  const font = ["fontWeight", "fontSize", "lineHeight", "fontFamily"].filter((name) => fields[name]);
+  const font = ["fontStyle", "fontWeight", "fontSize", "lineHeight", "fontFamily"].filter((name) => fields[name]);
   if (font.length) {
     const value = (name) => fields[name]?.value;
     const size = Number(value("fontSize") ?? 14);
     const lineHeight = value("lineHeight") !== undefined ? `/${lineHeightText(Number(value("lineHeight")), size)}` : "";
-    const shorthand = `${value("fontWeight") ?? 400} ${size}px${lineHeight} "${value("fontFamily") ?? "Source Sans Pro"}"`;
+    const italic = value("fontStyle") === "italic" ? "italic " : "";
+    const shorthand = `${italic}${value("fontWeight") ?? 400} ${size}px${lineHeight} "${value("fontFamily") ?? "Source Sans Pro"}"`;
     const tokens = [...new Set(font.map((name) => token(fields[name])).filter(Boolean))];
     // Beside a type Token, the fields this text sets itself.
-    const labels = { fontWeight: "weight", fontSize: "size", lineHeight: "line height", fontFamily: "font" };
+    const labels = { fontStyle: "style", fontWeight: "weight", fontSize: "size", lineHeight: "line height", fontFamily: "font" };
     const own = tokens.length ? font.filter((name) => !token(fields[name])).map((name) => labels[name]) : [];
     parts.push(`font ${shorthand}${tokens.join("")}${own.length ? ` (own ${own.join(", ")})` : ""}`);
   }
@@ -218,11 +232,11 @@ export function inspectionText(report, { details = false } = {}) {
     if (node.layout?.type === "grid") {
       const layout = node.layout;
       lines.push(
-        `${indent}  layout: grid · columns ${layout.columns.join(" ") || "none"} · rows ${layout.rows.join(" ") || "none"} · flow ${layout.flow} · gap row ${node.fields.rowGap ? fieldText(node.fields.rowGap) : layout.rowGap} column ${node.fields.columnGap ? fieldText(node.fields.columnGap) : layout.columnGap} · justify-items=${layout.justifyItems} · align=${layout.align} · justify=${layout.justify}`,
+        `${indent}  layout: grid · columns ${layout.columns.join(" ") || "none"} · rows ${layout.rows.join(" ") || "none"} · flow ${layout.flow} · ${gapText(node)} · justify-items=${layout.justifyItems} · align=${layout.align} · justify=${layout.justify}`,
       );
     } else if (node.layout) {
       lines.push(
-        `${indent}  layout: ${node.layout.type === "flex" ? node.layout.direction : node.layout.type} · gap=${fieldText(node.fields.gap)} · justify=${node.layout.justify} · align=${node.layout.align} · ${node.layout.wrap}`,
+        `${indent}  layout: ${node.layout.type === "flex" ? node.layout.direction : node.layout.type} · ${gapText(node)} · justify=${node.layout.justify} · align=${node.layout.align} · ${node.layout.wrap}`,
       );
     }
     if (node.layout) {
@@ -257,10 +271,11 @@ export function inspectionText(report, { details = false } = {}) {
         `${indent}  visible constraint: ${fieldText(node.fields.visible)} → ${node.visibility.value ? "visible" : "hidden"}${node.visibility.reason ? ` (${node.visibility.reason})` : ""}`,
       );
     if (node.text) {
-      const content =
-        !details && node.text.value.length > 120
-          ? `${node.text.value.slice(0, 120)}… (+${node.text.value.length - 120} chars; expand --element)`
-          : node.text.value;
+      let content = node.text.value;
+      if (!details && content.length > 120) {
+        const { prefix, omitted } = textExcerpt(content, 120);
+        content = `${prefix}… (+${omitted} chars; expand --element)`;
+      }
       lines.push(
         `${indent}  text: ${JSON.stringify(content)} · ${node.text.wrapping}`,
       );
@@ -300,6 +315,7 @@ export function inspectionText(report, { details = false } = {}) {
   lines.push(
     `Coverage: 1 selected combination · ${report.coverage.checks.join(", ")} · other sizes/states: not checked`,
   );
+  if (report.coverage.note) lines.push(report.coverage.note);
   for (const skipped of inspectionCoverage(report.coverage).skipped)
     lines.push(
       `Skipped: ${skipped.check} ×${skipped.count} · ${skipped.reason ?? skipped.code}`,

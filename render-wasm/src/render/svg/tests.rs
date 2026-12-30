@@ -540,21 +540,21 @@ fn exports_leaf_drop_shadow_as_svg_filter() {
     }
 
     let svg = render(&pool, id);
-    let expected_sigma = radius_to_sigma(8.0);
     // Geometry leaves: offset is geometric (silhouette), filter only blurs/tints
     // (matches GPU — no feMorphology, no SourceGraphic in the drop filter).
-    // Page padding shifts both passes; silhouette is padding+(4,6).
+    // The shadow extends 3 sigma on each side. Its offset (4,6) leaves
+    // page padding (8,6) above and to the left of the content.
     assert!(
-        svg.contains(r#"translate(15.3564 15.3564)"#),
+        svg.contains(r#"translate(12 12)"#),
         "drop silhouette must include geometric offset (4,6) over page pad: {svg}"
     );
     assert!(
-        svg.contains(r#"translate(11.3564 9.35641)"#),
+        svg.contains(r#"translate(8 6)"#),
         "content pass must stay at page pad without drop offset: {svg}"
     );
     assert!(
-        svg.contains(&format!("stdDeviation=\"{expected_sigma}\"")),
-        "drop blur sigma must match canvas: {svg}"
+        svg.contains(r#"stdDeviation="4""#),
+        "an 8px drop shadow uses a 4px sigma: {svg}"
     );
     assert!(
         svg.contains("filter=\"url(#fx"),
@@ -674,7 +674,7 @@ fn leaf_drop_offset_follows_rotation_in_user_space() {
 #[test]
 fn small_leaf_drop_shadow_filter_covers_page_not_bbox_percent() {
     // 16×16 + offset(4,4) blur 4: objectBoundingBox ±50% only leaves 8px margin,
-    // but reach is ~|offset|+3σ ≈ 12px — corners crop unless the filter is
+    // but reach is |offset|+3σ = 10px — corners crop unless the filter is
     // sized in userSpaceOnUse to the page (already padded via extrect).
     let mut pool = ShapesPool::new();
     let id = uid(1);
@@ -704,7 +704,7 @@ fn small_leaf_drop_shadow_filter_covers_page_not_bbox_percent() {
 
 #[test]
 fn large_blur_leaf_drop_shadow_filter_covers_page_not_bbox_percent() {
-    // 100×100 blur 40: ±50% of bbox = 50px, 3σ≈71px — halo crops with
+    // 100×100 blur 40: ±50% of bbox = 50px, 3σ = 60px — halo crops with
     // objectBoundingBox percentages.
     let mut pool = ShapesPool::new();
     let id = uid(1);
@@ -729,9 +729,8 @@ fn large_blur_leaf_drop_shadow_filter_covers_page_not_bbox_percent() {
 
     let svg = render(&pool, id);
     assert_filter_covers_page(&svg);
-    let sigma = radius_to_sigma(40.0);
     assert!(
-        svg.contains(&format!("stdDeviation=\"{sigma}\"")),
+        svg.contains(r#"stdDeviation="20""#),
         "large blur sigma must remain in the filter: {svg}"
     );
     insta::assert_snapshot!(svg);
@@ -766,7 +765,7 @@ fn sliver_leaf_drop_shadow_filter_covers_page_not_bbox_percent() {
     assert_filter_covers_page(&svg);
     // Geometric offset (0,12): silhouette y = page_pad_y + 12, content y = page_pad_y.
     assert!(
-        svg.contains(r#"translate(11.8923 12)"#) && svg.contains(r#"translate(11.8923 0)"#),
+        svg.contains(r#"translate(9 12)"#) && svg.contains(r#"translate(9 0)"#),
         "sliver drop must apply geometric offset (0,12): {svg}"
     );
     insta::assert_snapshot!(svg);
@@ -796,6 +795,10 @@ fn exports_leaf_inner_shadow_as_svg_filter() {
     }
 
     let svg = render(&pool, id);
+    assert!(
+        svg.contains(r#"stdDeviation="3""#),
+        "a 6px inner shadow uses the same 3px sigma as a drop shadow: {svg}"
+    );
     assert!(
         svg.contains("feComposite") && svg.contains("hardAlpha"),
         "inner shadow must use classic composite graph: {svg}"

@@ -4,12 +4,13 @@
 //         rename of a fully written and validated candidate.
 
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { SmallPenError } from "@smallpen/core";
 
 import { pathExists } from "./fs-utils.mjs";
+import { commitJournalPath } from "./local-package/journal.mjs";
 import { openPackage } from "./local-package.mjs";
 
 function escapeText(text) {
@@ -59,13 +60,56 @@ export function blankPackageFiles(name, { page = true } = {}) {
 
 // The package file is named after --name when given ("Team App" ->
 // team-app.smallpen), else after its folder.
-function packageFileStem(name, folder) {
+function workspacePackageFilename(folder, name) {
   const slug = String(name ?? "").normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "");
-  return slug || folder;
+  return `${slug || folder}.smallpen`;
+}
+
+// A refused init may report the revision of the exact target it would
+// have created. Never search a workspace or follow a link to another package.
+export async function existingInitTarget(locator, name) {
+  try {
+    const target = resolve(locator);
+    if (!(await lstat(target)).isDirectory()) return undefined;
+    let path = target;
+    if (!target.toLowerCase().endsWith(".smallpen")) {
+      path = join(target, workspacePackageFilename(basename(target), name));
+      if (!(await lstat(path)).isDirectory()) return undefined;
+    }
+    // Opening a package with a commit journal would trigger recovery.
+    if (await pathExists(commitJournalPath(path)) || !(await lstat(join(path, "index.html"))).isFile())
+      return undefined;
+    return { packagePath: path, currentRevision: (await openPackage(path)).revision };
+  } catch {
+    // An unreadable or invalid package must not replace the original refusal.
+    return undefined;
+  }
+}
+
+function targetExists(path, kind) {
+  return kind === "workspace"
+    ? new SmallPenError("workspace_already_exists", `Workspace target already exists: ${path}`, { workspacePath: path })
+    : new SmallPenError("package_already_exists", `Package target already exists: ${path}`, { packagePath: path });
+}
+
+// Another creator can publish a complete directory between the initial
+// existence check and rename. Report it just like a later retry.
+async function publishCandidate(candidate, target, kind) {
+  try {
+    await rename(candidate, target);
+  } catch (error) {
+    if (["ENOTEMPTY", "EEXIST", "ENOTDIR", "EPERM", "EACCES"].includes(error.code) && await pathExists(target))
+      throw targetExists(target, kind);
+    throw error;
+  }
 }
 
 async function writeFiles(packagePath, files) {
+  // Ask the actual filesystem about the longest filename a save will need
+  // before publishing a package that the editor cannot save.
+  await mkdir(packagePath, { recursive: true });
+  await pathExists(`${commitJournalPath(packagePath)}.${randomUUID()}.tmp`);
   for (const [entry, value] of files) {
     const output = join(packagePath, entry);
     await mkdir(dirname(output), { recursive: true });
@@ -100,7 +144,7 @@ export async function initializeBlankWorkspace(locator, options = {}) {
     throw new SmallPenError("invalid_workspace_path", "Workspace cannot be a filesystem root");
   }
   if (await pathExists(workspacePath)) {
-    throw new SmallPenError("workspace_already_exists", `Workspace target already exists: ${workspacePath}`, { workspacePath });
+    throw targetExists(workspacePath, "workspace");
   }
   const folder = basename(workspacePath);
   const name = packageName(options.name, folder);
@@ -108,11 +152,10 @@ export async function initializeBlankWorkspace(locator, options = {}) {
   const transaction = await mkdtemp(join(dirname(workspacePath), ".smallpen-init-"));
   const candidate = join(transaction, folder);
   try {
-    const stem = options.name !== undefined ? packageFileStem(options.name, folder) : folder;
-    const filename = `${stem}.smallpen`;
+    const filename = workspacePackageFilename(folder, options.name);
     await writeFiles(join(candidate, filename), blankPackageFiles(name, { page: options.page !== false }));
     await openPackage(join(candidate, filename));
-    await rename(candidate, workspacePath);
+    await publishCandidate(candidate, workspacePath, "workspace");
     return { layout, packagePath: join(workspacePath, filename), status: "initialized", workspacePath };
   } finally {
     await rm(transaction, { recursive: true, force: true });
@@ -125,7 +168,7 @@ export async function createBlankPackage(packageLocator, options = {}) {
     throw new SmallPenError("invalid_package_path", "SmallPen Package must use the .smallpen extension", { packagePath });
   }
   if (await pathExists(packagePath)) {
-    throw new SmallPenError("package_already_exists", `Package target already exists: ${packagePath}`, { packagePath });
+    throw targetExists(packagePath, "package");
   }
   const name = packageName(options.name, basename(packagePath).replace(/\.smallpen$/i, ""));
   const parent = dirname(packagePath);
@@ -135,7 +178,7 @@ export async function createBlankPackage(packageLocator, options = {}) {
   try {
     await writeFiles(candidatePath, blankPackageFiles(name, { page: options.page !== false }));
     await openPackage(candidatePath);
-    await rename(candidatePath, packagePath);
+    await publishCandidate(candidatePath, packagePath, "package");
     await rm(transactionPath, { force: true, recursive: true });
     return { packagePath, status: "created" };
   } catch (error) {

@@ -4,6 +4,9 @@ export {
   reconcilePackageViewState,
 } from "./local-workspace-session.mjs";
 export { openWorkspace, resolveWorkspace } from "./workspace.mjs";
+export { withOutputDirectoryLock } from "./local-package/lock.mjs";
+export { outputPackageRoot } from "./output-path.mjs";
+export { readRegularFile } from "./fs-utils.mjs";
 export {
   createEvidence,
   measureProjectionText,
@@ -16,15 +19,24 @@ export { batchHistoryPath, defaultHistoryCacheRoot } from "./history-cache.mjs";
 export {
   acceptPackageFiles,
   changedPaths,
+  editIdentity,
+  gateDirectory,
   gateFiles,
   isPackagePath,
+  prepareAcceptedWrite,
+  prepareGateWrite,
   readAccepted,
+  readGateRecord,
   revertFiles,
+  sharedAcceptedRevision,
+  sharedRollbackDirectory,
   writeAccepted,
+  writeGateRecord,
 } from "./check-gate.mjs";
 export {
   blankPackageFiles,
   createBlankPackage,
+  existingInitTarget,
   initializeBlankWorkspace,
 } from "./initialize.mjs";
 export {

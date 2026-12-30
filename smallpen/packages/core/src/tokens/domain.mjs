@@ -6,6 +6,7 @@ import {
   tokenAliasPath,
   tokenValueMatchesType,
 } from "./schema.mjs";
+import { activeTokenSetIds } from "./themes.mjs";
 
 function addPenpotLibraryTokens(library, filePath, state) {
   for (const tokenSet of library.sets) {
@@ -20,6 +21,7 @@ function addPenpotLibraryTokens(library, filePath, state) {
         overrideOf: undefined,
         path: tokenValue.name,
         rawValue: structuredClone(tokenValue.value),
+        ...(tokenValue.cssLiteral ? { cssLiteral: true } : {}),
         replacement: undefined,
         type: tokenValue.type,
         visibility: "public",
@@ -115,12 +117,14 @@ function resolveBaseToken(token, byPath) {
     }
     visiting.add(current.id);
     chain.push(current);
-    const alias = tokenAliasPath(current.rawValue);
+    const alias = tokenAliasPath(current.rawValue, current);
     if (!alias) {
       value = current.rawValue;
       break;
     }
     const target = byPath.get(alias);
+    // A known CSS name can have no value under the current selection.
+    if (!target && byPath.has(alias)) return;
     if (!target) {
       fail("missing_token_alias", `Missing Token alias: ${alias}`, {
         path: current.path,
@@ -153,16 +157,28 @@ function resolveBaseToken(token, byPath) {
 
 export function parseTokenEntries(manifest, entries) {
   const state = { byPath: new Map(), tokens: new Map() };
+  const cssByPath = new Map();
   for (const entry of manifest.entries.tokens) {
     const value = entries[entry];
     if (!isRecord(value) || !Array.isArray(value.sets) || !Array.isArray(value.themes)) {
       fail("invalid_token_file", `${entry} must contain a Token Library object`, { entry });
     }
     addPenpotLibraryTokens(value, entry, state);
+    // CSS resolves the last active declaration. Following the first
+    // declaration can join aliases from mutually exclusive options.
+    if (entry === "tokens.css") {
+      const active = activeTokenSetIds(value);
+      for (const set of value.sets) {
+        for (const token of set.tokens) {
+          if (active.has(set.id)) cssByPath.set(token.name, state.tokens.get(token.id));
+          else if (!cssByPath.has(token.name)) cssByPath.set(token.name, undefined);
+        }
+      }
+    }
   }
   for (const token of state.tokens.values()) {
     if (token.rawValue !== undefined) {
-      resolveBaseToken(token, state.byPath);
+      resolveBaseToken(token, token.filePath === "tokens.css" ? cssByPath : state.byPath);
     } else {
       fail(
         "missing_token_value",

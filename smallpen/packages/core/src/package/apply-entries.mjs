@@ -403,6 +403,7 @@ export function applySetTokenValue(snapshot, operation, inverseOperations) {
       ? tokenLocation(snapshot, operation.tokenId, false)
       : tokenLocation(snapshot, operation.path, true);
   restoreEntryInverse(snapshot, "tokens", location.entry, inverseOperations);
+  if (location.definition.value !== operation.value) delete location.definition.cssLiteral;
   location.definition.value = structuredClone(operation.value);
   return { affectedIds: [location.token.id], entries: [location.entry] };
 }

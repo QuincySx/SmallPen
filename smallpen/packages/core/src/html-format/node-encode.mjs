@@ -3,9 +3,9 @@
 // POS:    The encode half of the vocabulary: node fields -> classes. Values
 //         layout derives (flex positions, hug and fill sizes) are not written.
 
-import { formatGradient, formatLength, formatNumber, formatShadow, formatTracks, normalizeHex, tokenTypeOfName } from "./vocabulary.mjs";
+import { formatGradient, formatLength, formatNumber, formatShadow, formatTokenNumber, formatTracks, normalizeHex, tokenTypeOfName } from "./vocabulary.mjs";
 import { cellsByChild, explicitLines } from "./grid-cells.mjs";
-import { DEFAULT_FONT_SIZE } from "./style-slots.mjs";
+import { currentTextUnits, DEFAULT_FONT_SIZE } from "../text-units.mjs";
 import { formatInteraction } from "./interactions.mjs";
 
 // The editor derives these fields from the document.
@@ -28,6 +28,7 @@ const KNOWN_FIELDS = new Set([
 ]);
 const TEXT_STYLE_FIELDS = new Set([
   "fontFamily", "fontSize", "fontWeight", "fontStyle", "lineHeight", "letterSpacing",
+  "lineHeightPx", "letterSpacingEm",
   "textAlign", "textDecoration", "textTransform", "verticalAlign", "textDirection",
   "fontId", "fontVariantId", "typographyRef",
 ]);
@@ -285,13 +286,21 @@ export function textStyleClasses(writer, style, ctx, base = {}, overrides = []) 
   if (!writer.token("font", "fontFamily") && !same("fontFamily")) {
     writer.add(`font-[${String(style.fontFamily).replace(/ /g, "_")}]`);
   }
-  if (!writer.token("text", "fontSize") && !same("fontSize")) writer.add(`text-${px(style.fontSize)}`);
+  const sizeToken = writer.token("text", "fontSize");
+  if (!sizeToken && !same("fontSize")) writer.add(`text-${px(style.fontSize)}`);
   if (!writer.token("font", "fontWeight") && !same("fontWeight")) writer.add(`font-[${Number.parseInt(style.fontWeight, 10)}]`);
+  const { lineHeightPx, letterSpacingEm } = currentTextUnits(style);
   if (!same("lineHeight")) {
     const size = Number(style.fontSize ?? typography?.fontSize ?? base.fontSize ?? DEFAULT_FONT_SIZE);
-    writer.add(`leading-[${lineHeightText(Number(style.lineHeight), size)}]`);
+    const height = lineHeightPx !== undefined ? `${formatTokenNumber(lineHeightPx)}px`
+      : sizeToken || typographyName ? formatTokenNumber(style.lineHeight)
+      : lineHeightText(Number(style.lineHeight), size);
+    writer.add(`leading-[${height}]`);
   }
-  if (!writer.token("tracking", "letterSpacing") && !same("letterSpacing")) writer.add(`tracking-${px(style.letterSpacing)}`);
+  if (!writer.token("tracking", "letterSpacing") && !same("letterSpacing")) {
+    const tracking = letterSpacingEm !== undefined ? `[${formatTokenNumber(letterSpacingEm)}em]` : px(style.letterSpacing);
+    writer.add(`tracking-${tracking}`);
+  }
   const keywords = {
     textAlign: { left: "text-left", center: "text-center", right: "text-right", justify: "text-justify" },
     fontStyle: { italic: "italic", normal: "not-italic" },
@@ -301,7 +310,7 @@ export function textStyleClasses(writer, style, ctx, base = {}, overrides = []) 
     textDirection: { ltr: "text-ltr", rtl: "text-rtl" },
   };
   for (const [field, map] of Object.entries(keywords)) {
-    if (style[field] === undefined || base[field] === style[field]) continue;
+    if (same(field)) continue;
     const cls = map[style[field]];
     if (!cls) throw unsupported(`text style ${field}=${style[field]} has no class`, { field });
     writer.add(cls);

@@ -4,8 +4,10 @@
 // rebuilds the earlier revision from the batch history and compares it
 // with the current one, so a person's edits in the App reach the agent as
 // a short list it can align code with.
+import { canonicalJSON } from "./canonical.mjs";
 import { canvasLayout, resolveCanvases } from "./canvases.mjs";
 import { listEffectiveTokens } from "./tokens/resolver.mjs";
+import { tokenAliasPath } from "./tokens/schema.mjs";
 import { bindingTargetField } from "./internal.mjs";
 import { flowLinks } from "./named-edits.mjs";
 import { defaultTokenWorkspace, listTokenThemes, selectTokenThemes } from "./tokens/themes.mjs";
@@ -13,15 +15,27 @@ import { defaultTokenWorkspace, listTokenThemes, selectTokenThemes } from "./tok
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const short = (value) => {
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return text === undefined ? "none" : text.length > 48 ? `${text.slice(0, 45)}...` : text;
+  if (text === undefined) return "none";
+  if (text.length <= 48) return text;
+  const end = text.codePointAt(44) > 0xffff ? 44 : 45;
+  return `${text.slice(0, end)}...`;
 };
 
 // --- Tokens -----------------------------------------------------------------
 
-// path -> {type, value, values: {"Group/Option": value}}: the default value
-// and the value under each other option, as token list shows them.
-function tokenTable(snapshot, foundation) {
-  const workspace = defaultTokenWorkspace({ product: snapshot, foundation });
+function tokenView(product, foundation) {
+  const workspace = defaultTokenWorkspace({ product, foundation });
+  const themes = listTokenThemes(workspace.product, workspace.foundation);
+  const groupSizes = new Map();
+  for (const { group } of themes) groupSizes.set(group, (groupSizes.get(group) ?? 0) + 1);
+  return { workspace, themes, groupSizes, paths: new Set(themes.map(theme => theme.path)) };
+}
+
+// path -> {type, value, values: {"Group/Option": value}}: the value under
+// the shared selection and under each other option, as token list shows them.
+function tokenTable(view, defaults) {
+  const shared = view.themes.filter(theme => !theme.active && defaults.get(theme.group) === theme.path);
+  const workspace = selectTokenThemes(view.workspace, shared.map(theme => theme.path));
   const read = (selection) =>
     new Map(
       listEffectiveTokens(selection.product, { foundation: selection.foundation }).map((item) => [
@@ -30,17 +44,69 @@ function tokenTable(snapshot, foundation) {
       ]),
     );
   const table = read(workspace);
-  const themes = listTokenThemes(snapshot, foundation);
-  // The options the default values are read under: "mode/light".
-  table.defaults = themes.filter((theme) => theme.active).map((theme) => theme.path);
-  for (const theme of themes) {
+  for (const theme of view.themes) {
     const under = read(selectTokenThemes(workspace, [theme.path]));
+    for (const [path, token] of under) {
+      if (!table.has(path)) table.set(path, { type: token.type, value: undefined });
+    }
     for (const [path, entry] of table) {
       const value = under.get(path)?.value;
-      if (value !== undefined && !same(value, entry.value)) (entry.values ??= {})[theme.path] = value;
+      if (!same(value, entry.value)) (entry.values ??= {})[theme.path] = value;
+    }
+  }
+  // Two targets can resolve alike except under a combination of options.
+  // Read each definition once instead of enumerating those combinations.
+  for (const source of new Set([workspace.foundation, workspace.product])) {
+    for (const token of source?.domain.tokens.values() ?? []) {
+      if (source !== workspace.product && token.visibility !== "public") continue;
+      const target = tokenAliasPath(token.rawValue, token);
+      // A sparse alias may have no value in any single-option preview.
+      if (target && !table.has(token.path)) table.set(token.path, { type: token.type, value: undefined });
+      const entry = table.get(token.path);
+      if (target) (entry.aliases ??= new Map()).set(token.group ?? "base", target);
+      // CSS sets are in resolver order. Within a group only one option can win.
+      if (entry && token.filePath === "tokens.css" && view.paths.has(token.group)) {
+        const group = token.group.split("/")[0];
+        const groups = entry.groups ??= new Map();
+        if (!groups.has(group)) groups.set(group, new Map());
+        groups.get(group).set(token.group, token);
+      }
     }
   }
   return table;
+}
+
+function priorityCandidates(groups, other, view) {
+  const candidates = new Map();
+  let masked = false;
+  for (const [group, definitions] of [...groups].reverse()) {
+    const examples = new Map();
+    candidates.set(group, { rank: candidates.size, examples });
+    if (masked) continue;
+    // A later group that defines this Token in every option always wins.
+    masked = definitions.size === view.groupSizes.get(group);
+    for (const [scope, token] of definitions) {
+      if (!other.get(group)?.has(scope)) continue;
+      examples.set(canonicalJSON([token.rawValue, !!token.cssLiteral]), scope);
+      // Two distinct definitions suffice to show a difference with any other group.
+      if (examples.size === 2) break;
+    }
+  }
+  return candidates;
+}
+
+function priorityChange(before, after, prior, current) {
+  if (!(before?.size > 1 && after?.size > 1) || same([...before.keys()], [...after.keys()])) return;
+  const old = priorityCandidates(before, after, prior);
+  const now = priorityCandidates(after, before, current);
+  for (const [left, from] of old) {
+    for (const [right, to] of now) {
+      if (!(from.rank < old.get(right)?.rank && to.rank < now.get(left)?.rank)) continue;
+      for (const [a, previous] of from.examples)
+        for (const [b, next] of to.examples)
+          if (a !== b) return `priority ${previous} → ${next} when both are active`;
+    }
+  }
 }
 
 // A typography or shadow Token reads key by key: "font family Inter →
@@ -55,8 +121,17 @@ function valueChange(from, to) {
 }
 
 function tokenChanges(before, after, options) {
-  const old = tokenTable(before, options.beforeFoundation);
-  const now = tokenTable(after, options.afterFoundation);
+  const prior = tokenView(before, options.beforeFoundation);
+  const current = tokenView(after, options.afterFoundation);
+  // Compare like options, preferring the new default if both sides have it.
+  // A switch by itself belongs to the theme, not its Token definitions.
+  const defaults = new Map();
+  for (const theme of [...prior.themes, ...current.themes]) {
+    if ((theme.active || !defaults.has(theme.group)) && prior.paths.has(theme.path) && current.paths.has(theme.path))
+      defaults.set(theme.group, theme.path);
+  }
+  const now = tokenTable(current, defaults);
+  const old = tokenTable(prior, defaults);
   const changes = [];
   for (const [path, entry] of now) {
     const previous = old.get(path);
@@ -71,14 +146,22 @@ function tokenChanges(before, after, options) {
     }
     const details = [];
     if (previous.type !== entry.type) details.push(`type ${previous.type} → ${entry.type}`);
+    const priority = priorityChange(previous.groups, entry.groups, prior, current);
+    if (priority) details.push(priority);
+    const scopes = new Set([...(previous.aliases?.keys() ?? []), ...(entry.aliases?.keys() ?? [])]);
+    const alias = target => target ? `var(--${target})` : "none";
+    for (const scope of scopes) {
+      const from = previous.aliases?.get(scope), to = entry.aliases?.get(scope);
+      if (from !== to) details.push(`${scope} alias ${alias(from)} → ${alias(to)}`);
+    }
     // A Token that differs by option says which option its default is.
     const groups = new Set(Object.keys({ ...(previous.values ?? {}), ...(entry.values ?? {}) }).map((path) => path.split("/")[0]));
-    const under = now.defaults?.filter((path) => groups.has(path.split("/")[0])) ?? [];
+    const under = [...defaults.values()].filter((path) => groups.has(path.split("/")[0]));
     if (!same(previous.value, entry.value)) details.push(`${under.length ? `${under.join(" + ")} ` : ""}${valueChange(previous.value, entry.value)}`);
     const options = new Set([...Object.keys(previous.values ?? {}), ...Object.keys(entry.values ?? {})]);
     for (const option of options) {
-      const from = previous.values?.[option] ?? previous.value;
-      const to = entry.values?.[option] ?? entry.value;
+      const from = !prior.paths.has(option) ? undefined : Object.hasOwn(previous.values ?? {}, option) ? previous.values[option] : previous.value;
+      const to = !current.paths.has(option) ? undefined : Object.hasOwn(entry.values ?? {}, option) ? entry.values[option] : entry.value;
       if (!same(from, to) && !(same(previous.value, from) && same(entry.value, to)))
         details.push(`${option} ${valueChange(from, to)}`);
     }
@@ -101,8 +184,7 @@ function assetTable(snapshot) {
   return table;
 }
 
-function assetChanges(before, after) {
-  const old = assetTable(before), now = assetTable(after);
+function assetChanges(old, now) {
   const nameOf = (asset) => asset.name ?? asset.family ?? asset.fontFamily ?? asset.id;
   const changes = [];
   for (const [key, { kind, asset }] of now) {
@@ -120,14 +202,19 @@ function assetChanges(before, after) {
 // --- themes -----------------------------------------------------------------
 
 function themeChanges(before, after, options) {
-  const old = listTokenThemes(before, options.beforeFoundation);
-  const now = listTokenThemes(after, options.afterFoundation);
+  const old = tokenView(before, options.beforeFoundation).themes;
+  const now = tokenView(after, options.afterFoundation).themes;
   const changes = [];
   for (const theme of now) {
     const previous = old.find(({ id }) => id === theme.id);
     if (!previous) changes.push({ kind: "theme", name: theme.path, change: "added" });
     else if (previous.path !== theme.path)
       changes.push({ kind: "theme", name: theme.path, change: "renamed", detail: `was ${previous.path}` });
+    if (theme.active) {
+      const from = old.find(item => item.active && item.group === theme.group && item.owner === theme.owner);
+      if (from && from.id !== theme.id && from.path !== theme.path)
+        changes.push({ kind: "theme", name: theme.group, change: "changed", detail: `default ${from.path} → ${theme.path}` });
+    }
   }
   for (const theme of old)
     if (!now.some(({ id }) => id === theme.id)) changes.push({ kind: "theme", name: theme.path, change: "removed" });
@@ -148,10 +235,61 @@ function elementPath(nodes, rootId, id) {
   return names.join(" / ");
 }
 
-function paint(list) {
-  const first = Array.isArray(list) ? list[0] : undefined;
-  if (!first) return "none";
-  return first.color ?? first.type ?? "paint";
+function paintName(layer, names) {
+  if (!layer) return "none";
+  const base = layer.mediaRef ? `image ${names.image(layer.mediaRef)}` : layer.color ?? layer.type ?? "paint";
+  return base + (layer.opacity !== undefined && layer.opacity !== 1 ? ` opacity ${layer.opacity}` : "");
+}
+
+// A single shadow is stored as an object, multiple shadows as a list.
+const layersOf = value => Array.isArray(value) ? value : value ? [value] : [];
+
+function paintBindings(node, field, index) {
+  const bindings = node.tokenBindings;
+  if (!bindings || !["fills", "strokes"].includes(field)) return {};
+  const color = bindings[`${field}.${index}`] ?? (index === 0 ? bindings[field === "fills" ? "fill" : "stroke"] : undefined);
+  const width = field === "strokes" ? bindings[`strokeWidth.${index}`] ?? (index === 0 ? bindings.strokeWidth : undefined) : undefined;
+  return { color, width };
+}
+
+// Compare each property before shortening the description. A long first
+// layer, or a Token controlling its color, says nothing about later layers.
+function layerChanges(field, old, now, names) {
+  const before = layersOf(old[field]), after = layersOf(now[field]);
+  const word = { fills: "fill", strokes: "stroke", shadow: "shadow" }[field];
+  const words = { offsetX: "offset x", offsetY: "offset y", mediaRef: "image" };
+  const changes = [];
+  function compare(label, from, to, boundColor = false, boundWidth = false) {
+    if (same(from, to)) return;
+    if (!from || !to || from.type !== to.type) {
+      changes.push(`${label} ${paintName(from, names)} → ${paintName(to, names)}`);
+      return;
+    }
+    for (const key of new Set([...Object.keys(from), ...Object.keys(to)])) {
+      if (same(from[key], to[key])) continue;
+      if ((boundColor && ["color", "opacity"].includes(key)) || (boundWidth && key === "width")) continue;
+      if (key === "stops") {
+        layers(label + " stop", from.stops ?? [], to.stops ?? []);
+        continue;
+      }
+      const value = entry => key === "mediaRef" ? names.image(entry[key]) : short(entry[key] ?? (key === "opacity" ? 1 : undefined));
+      const a = value(from), b = value(to);
+      const name = key === "color" && from.type === "solid" ? label : `${label} ${words[key] ?? key}`;
+      if (a !== b) changes.push(`${name} ${a} → ${b}`);
+      else if (key !== "opacity") changes.push(`${name} changed`);
+    }
+  }
+  function layers(name, from, to) {
+    const count = Math.max(from.length, to.length);
+    for (let i = 0; i < count; i++) {
+      const a = name === word ? paintBindings(old, field, i) : {};
+      const b = name === word ? paintBindings(now, field, i) : {};
+      compare(count === 1 ? name : `${name} ${i + 1}`, from[i], to[i],
+        a.color && sameBinding(a.color, b.color, names), a.width && sameBinding(a.width, b.width, names));
+    }
+  }
+  layers(word, before, after);
+  return changes;
 }
 
 const IGNORED = new Set(["id", "children", "interactions"]);
@@ -176,11 +314,19 @@ function layoutDecided(node, parent) {
 // Values that follow the same Token in both versions changed with the
 // Token, which is reported once as a Token change.
 const TYPOGRAPHY_KEYS = new Set(["fontFamily", "fontSize", "fontWeight", "lineHeight", "letterSpacing", "fontStyle", "fontId", "fontVariantId"]);
-const FOLLOWS = { textStyle: ["typography"], fills: ["fill", "fills.0"], strokes: ["stroke", "strokes.0"], cornerRadius: ["cornerRadius", "radius"], width: ["width"], height: ["height"], "layout-gap": ["rowGap", "columnGap", "itemSpacing"], "layout-padding": ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"] };
-function followsToken(old, now, field) {
+const FOLLOWS = { textStyle: ["typography"], cornerRadius: ["cornerRadius", "radius"], width: ["width"], height: ["height"], "layout-gap": ["rowGap", "columnGap", "itemSpacing"], "layout-padding": ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"] };
+// Different options can bind to different ids for the same Token path.
+function sameBinding(from, to, names) {
+  if (same(from, to)) return true;
+  if (!from || !to || from.packageId !== to.packageId) return false;
+  const path = names.token(from);
+  return path !== "a removed Token" && path === names.token(to);
+}
+
+function followsToken(old, now, field, names) {
   const bindings = FOLLOWS[field] ?? [];
   return bindings.some((name) => now.tokenBindings?.[name]) &&
-    bindings.every((name) => same(old.tokenBindings?.[name], now.tokenBindings?.[name]));
+    bindings.every((name) => sameBinding(old.tokenBindings?.[name], now.tokenBindings?.[name], names));
 }
 
 function nodeFieldChanges(old, now, names, decided = {}) {
@@ -192,7 +338,7 @@ function nodeFieldChanges(old, now, names, decided = {}) {
   );
   const take = (key) => changed.delete(key);
   for (const field of Object.keys(FOLLOWS)) {
-    if (!changed.has(field) || !followsToken(old, now, field)) continue;
+    if (!changed.has(field) || !followsToken(old, now, field, names)) continue;
     // A typography Token sets the font; alignment and case stay the
     // element's own.
     if (field === "textStyle") {
@@ -218,8 +364,12 @@ function nodeFieldChanges(old, now, names, decided = {}) {
     details.push(`size ${sizeOf(old)} → ${sizeOf(now)}`);
   if (take("x") | take("y"))
     details.push(`position ${Math.round(old.x ?? 0)},${Math.round(old.y ?? 0)} → ${Math.round(now.x ?? 0)},${Math.round(now.y ?? 0)}`);
-  if (take("fills")) details.push(`fill ${paint(old.fills)} → ${paint(now.fills)}`);
-  if (take("strokes")) details.push(`stroke ${paint(old.strokes)} → ${paint(now.strokes)}`);
+  for (const field of ["fills", "strokes", "shadow"])
+    if (take(field)) details.push(...layerChanges(field, old, now, names));
+  if (take("mediaRef")) {
+    const from = names.image(old.mediaRef), to = names.image(now.mediaRef);
+    details.push(from === to ? `relinked image ${to}` : `image ${from} → ${to}`);
+  }
   // Text and visibility read as their Token's name while they follow one,
   // so "text text.greeting → "Hi"" says the text stopped following it.
   const valueOf = (node, field) => {
@@ -229,16 +379,16 @@ function nodeFieldChanges(old, now, names, decided = {}) {
   };
   const textChanged = take("text") | take("textBlocks");
   const visibleChanged = take("visible");
-  const bindingChanged = (field) => !same(old.tokenBindings?.[field], now.tokenBindings?.[field]);
+  const bindingChanged = (field) => !sameBinding(old.tokenBindings?.[field], now.tokenBindings?.[field], names);
   // Only when the words differ: an unset field and its default read the same.
-  if ((textChanged || bindingChanged("text")) && (textOf(old) !== textOf(now) || bindingChanged("text"))) details.push(`text ${valueOf(old, "text")} → ${valueOf(now, "text")}`);
+  if (bindingChanged("text") || (textChanged && !now.tokenBindings?.text && textOf(old) !== textOf(now))) details.push(`text ${valueOf(old, "text")} → ${valueOf(now, "text")}`);
   if ((visibleChanged || bindingChanged("visible")) && valueOf(old, "visible") !== valueOf(now, "visible")) details.push(`visible ${valueOf(old, "visible")} → ${valueOf(now, "visible")}`);
   if (take("tokenBindings")) {
     const fields = new Set([...Object.keys(old.tokenBindings ?? {}), ...Object.keys(now.tokenBindings ?? {})]);
     for (const field of fields) {
       if (field === "text" || field === "visible") continue;
       const from = old.tokenBindings?.[field], to = now.tokenBindings?.[field];
-      if (!same(from, to)) details.push(`${STYLE_WORDS[field] ?? FIELD_WORDS[field] ?? field} token ${from ? names.token(from) : "none"} → ${to ? names.token(to) : "none"}`);
+      if (bindingChanged(field)) details.push(`${STYLE_WORDS[field] ?? FIELD_WORDS[field] ?? field} token ${from ? names.token(from) : "none"} → ${to ? names.token(to) : "none"}`);
     }
   }
   // A text style reads key by key: "font size 13 → 16".
@@ -347,7 +497,7 @@ function overrideChanges(old, now, component, names) {
     if (bound.length) return bound.join("+");
     const raw = overrides[`${element}:${field}`];
     if (raw === undefined) return "none";
-    if (field === "fills" || field === "strokes") return paint(raw);
+    if (field === "fills" || field === "strokes") return layersOf(raw).map(layer => paintName(layer, names)).join(", ") || "none";
     if (field === "variant") return names.variantOf(component, element, raw);
     return field === "text" ? `"${short(raw)}"` : short(raw);
   };
@@ -386,10 +536,43 @@ function overrideChanges(old, now, component, names) {
   return [...merged].filter(([, { from, to }]) => from !== to).map(([key, { from, to }]) => `${key} ${from} → ${to}`);
 }
 
-// Elements renamed or moved: a removed element and an added one of the same
-// kind, with the same text, component or children (by name), are one
-// element under a new name or parent. Returns Map(new id -> old id) for
-// them and the elements under them, paired by name.
+// A file edit can regenerate every id under a renamed element. Compare the
+// actual design, including its descendants, without the outer name or position.
+function renameContent(nodes, root) {
+  const visit = key => {
+    const { id, children = [], ...fields } = nodes[key];
+    // The binding identifies the design even when the same edit also
+    // changes the Token value. Keep alignment and other local text styles.
+    if (fields.tokenBindings) for (const [field, bindings] of Object.entries(FOLLOWS)) {
+      if (!bindings.some(binding => fields.tokenBindings[binding])) continue;
+      if (field === "textStyle")
+        fields.textStyle = Object.fromEntries(Object.entries(fields.textStyle ?? {}).filter(([name]) => !TYPOGRAPHY_KEYS.has(name)));
+      else delete fields[field];
+    }
+    if (fields.tokenBindings) for (const field of ["fills", "strokes"]) {
+      if (!fields[field]) continue;
+      fields[field] = fields[field].map((layer, index) => {
+        const bindings = paintBindings(fields, field, index);
+        const local = { ...layer };
+        if (bindings.color) {
+          delete local.color;
+          delete local.opacity;
+        }
+        if (bindings.width) delete local.width;
+        return local;
+      });
+    }
+    if (key === root) {
+      delete fields.name;
+      delete fields.x;
+      delete fields.y;
+    }
+    return [fields, children.map(visit)];
+  };
+  return canonicalJSON(visit(root));
+}
+
+// Map each renamed or moved element and its descendants to their old ids.
 function matchRenames(oldNodes, newNodes) {
   const pairs = new Map();
   const parentsOf = (nodes) => {
@@ -401,9 +584,11 @@ function matchRenames(oldNodes, newNodes) {
   const added = new Set(Object.keys(newNodes).filter((id) => ownNode(id) && !oldNodes[id]));
   if (!removed.size || !added.size) return pairs;
   const oldParents = parentsOf(oldNodes), newParents = parentsOf(newNodes);
+  const signatures = new Map();
   const signature = (nodes, id) => {
     const node = nodes[id];
-    return JSON.stringify([node.type, node.instance?.component?.assetId ?? null, node.type === "TEXT" ? textOf(node) : null, (node.children ?? []).map((child) => nodes[child]?.name)]);
+    if (!signatures.has(node)) signatures.set(node, renameContent(nodes, id));
+    return signatures.get(node);
   };
   const tops = (ids, parents) => [...ids].filter((id) => !ids.has(parents.get(id)));
   const oldTops = tops(removed, oldParents);
@@ -415,6 +600,7 @@ function matchRenames(oldNodes, newNodes) {
   };
   const pair = (newId, oldId) => {
     pairs.set(newId, oldId);
+    taken.add(oldId);
     for (const child of newNodes[newId].children ?? []) {
       const match = (oldNodes[oldId].children ?? []).find((other) => oldNodes[other]?.name === newNodes[child]?.name && !newNodes[other]);
       if (match && added.has(child)) pair(child, match);
@@ -422,18 +608,21 @@ function matchRenames(oldNodes, newNodes) {
   };
   const match = (id, pool) => {
     const wanted = signature(newNodes, id);
-    let candidates = pool.filter((old) => !taken.has(old) && !pairedOld().has(old) && signature(oldNodes, old) === wanted);
+    let candidates = pool.filter((old) => !taken.has(old) && signature(oldNodes, old) === wanted);
     // Several look alike (copies of one component): the one with its name.
     if (candidates.length > 1) candidates = candidates.filter((old) => oldNodes[old].name === newNodes[id].name);
     if (candidates.length !== 1) return;
-    taken.add(candidates[0]);
+    // The old element must also have only one possible successor.
+    const name = oldNodes[candidates[0]].name;
+    for (const other of added)
+      if (other !== id && !pairs.has(other) && (name !== newNodes[id].name || name === newNodes[other].name) &&
+          signature(newNodes, other) === wanted) return;
     pair(id, candidates[0]);
   };
-  const pairedOld = () => new Set(pairs.values());
   for (const id of tops(added, newParents)) match(id, oldTops);
   // Moved into a new container: an added element under an added parent
   // that matches a removed one anywhere, outermost first.
-  const rest = [...removed].filter((id) => !pairedOld().has(id));
+  const rest = [...removed].filter((id) => !taken.has(id));
   for (const id of [...added].filter((id) => !pairs.has(id)).sort((left, right) => depth(left, newParents) - depth(right, newParents)))
     if (!pairs.has(id)) match(id, rest);
   return pairs;
@@ -530,37 +719,39 @@ function alignByPath(before, after) {
 function componentChanges(before, after, names) {
   const changes = [];
   const old = before.domain.componentSets;
-  // A component file renamed: a removed and an added component with the same
-  // properties and values are one component under a new name.
-  const props = (set) => JSON.stringify(set.axes.map((axis) => [axis.name.toLowerCase(), axis.domain]));
-  const removedSets = [...old.values()].filter((set) => !after.domain.componentSets.has(set.id));
-  const renamedFrom = new Map();
-  for (const set of after.domain.componentSets.values()) {
-    if (old.has(set.id)) continue;
-    const candidates = removedSets.filter((other) => props(other) === props(set) && ![...renamedFrom.values()].includes(other));
-    if (candidates.length === 1) renamedFrom.set(set.id, candidates[0]);
-  }
-  // One component gone and one new, with a property in common: renamed
-  // while its values changed (a ghost style added).
-  const addedLeft = [...after.domain.componentSets.values()].filter((set) => !old.has(set.id) && !renamedFrom.has(set.id));
-  const removedLeft = removedSets.filter((set) => ![...renamedFrom.values()].includes(set));
-  if (addedLeft.length === 1 && removedLeft.length === 1 &&
-    addedLeft[0].axes.some((axis) => removedLeft[0].axes.some((other) => other.name.toLowerCase() === axis.name.toLowerCase())))
-    renamedFrom.set(addedLeft[0].id, removedLeft[0]);
   // A variant by its values, property by property name (a renamed
   // component's axes have new ids).
   const values = (set, variant) => JSON.stringify(set.axes.map((axis) => [axis.name.toLowerCase(), variant.selection?.[axis.id]]).sort());
+  const removedSets = [...old.values()].filter(set => !after.domain.componentSets.has(set.id));
+  const addedSets = [...after.domain.componentSets.values()].filter(set => !old.has(set.id));
+  // A rename may add a property value. Every existing combination must
+  // still have the same design, with a unique match in both directions.
+  const designs = new Map();
+  const variants = set => {
+    if (!designs.has(set)) designs.set(set, new Map(set.variants.map(variant =>
+      [values(set, variant), renameContent(variant.nodes, variant.rootId)])));
+    return designs.get(set);
+  };
+  const retains = (previous, next) => previous.variants.length > 0 &&
+    [...variants(previous)].every(([key, content]) => variants(next).get(key) === content);
+  const renamedFrom = new Map();
+  for (const set of addedSets) {
+    const candidates = removedSets.filter(other => retains(other, set));
+    if (candidates.length === 1 && addedSets.filter(other => retains(candidates[0], other)).length === 1)
+      renamedFrom.set(set.id, candidates[0]);
+  }
   for (const set of after.domain.componentSets.values()) {
     const previous = old.get(set.id) ?? renamedFrom.get(set.id);
+    const target = { component: set.name };
     if (!previous) {
-      changes.push({ kind: "component", name: set.name, change: "added", detail: `${set.variants.length} variant${set.variants.length === 1 ? "" : "s"}` });
+      changes.push({ kind: "component", target, name: set.name, change: "added", detail: `${set.variants.length} variant${set.variants.length === 1 ? "" : "s"}` });
       continue;
     }
     if (previous.name !== set.name)
-      changes.push({ kind: "component", name: set.name, change: "renamed", detail: `was ${previous.name}` });
+      changes.push({ kind: "component", target, name: set.name, change: "renamed", detail: `was ${previous.name}` });
     const axes = (list) => list.map((axis) => `${axis.name}: ${axis.domain.join("|")}`).join(" · ");
     if (axes(previous.axes) !== axes(set.axes))
-      changes.push({ kind: "component", name: set.name, change: "changed", detail: `properties ${axes(previous.axes) || "none"} → ${axes(set.axes) || "none"}` });
+      changes.push({ kind: "component", target, name: set.name, change: "changed", detail: `properties ${axes(previous.axes) || "none"} → ${axes(set.axes) || "none"}` });
     // The same element change in every variant is reported once.
     const grouped = new Map();
     for (const variant of set.variants) {
@@ -569,7 +760,7 @@ function componentChanges(before, after, names) {
       const matched = same ?? previous.variants.find((candidate) => values(previous, candidate) === values(set, variant));
       const before = matched && !same ? alignByPath(matched, variant) : matched;
       if (!before) {
-        changes.push({ kind: "component", name: `${set.name} (${label})`, change: "added" });
+        changes.push({ kind: "component", target: { ...target, variant: label }, name: `${set.name} (${label})`, change: "added" });
         continue;
       }
       for (const change of nodeChanges(label, before, variant, names)) {
@@ -582,6 +773,7 @@ function componentChanges(before, after, names) {
     for (const change of grouped.values())
       changes.push({
         kind: "component",
+        target: change.labels.length === 1 && change.labels[0] ? { ...target, variant: change.labels[0] } : target,
         name: (() => {
           const labels = change.labels.length === set.variants.length && set.variants.length > 1 ? "all variants" : variantsText(set, change.variants, change.labels);
           return labels ? `${set.name} (${labels})` : set.name;
@@ -624,22 +816,23 @@ function pageChanges(before, after, names) {
   for (const [id, screen] of now) {
     const previous = old.get(id);
     if (!previous) {
-      changes.push({ kind: "page", name: screen.name, change: "added", detail: screen.presentations.map((presentation) => pageContents(presentation, names)).join("; ") });
+      changes.push({ kind: "page", target: { page: screen.name }, name: screen.name, change: "added", detail: screen.presentations.map((presentation) => pageContents(presentation, names)).join("; ") });
       continue;
     }
     if (previous.name !== screen.name)
-      changes.push({ kind: "page", name: screen.name, change: "renamed", detail: `was ${previous.name}` });
+      changes.push({ kind: "page", target: { page: screen.name }, name: screen.name, change: "renamed", detail: `was ${previous.name}` });
     for (const presentation of screen.presentations) {
       const platform = presentation.platform ?? presentation.name;
+      const item = { kind: "page", name: `${screen.name} (${platform})`, target: { page: screen.name, platform } };
       const was = previous.presentations.find(({ id: other }) => other === presentation.id);
       if (!was) {
-        changes.push({ kind: "page", name: `${screen.name} (${platform})`, change: "added", detail: pageContents(presentation, names) });
+        changes.push({ ...item, change: "added", detail: pageContents(presentation, names) });
         continue;
       }
       for (const change of nodeChanges(platform, was, presentation, names))
-        changes.push({ kind: "page", name: `${screen.name} (${platform})`, element: change.element, change: change.change, ...(change.detail ? { detail: change.detail } : {}) });
+        changes.push({ ...item, element: change.element, change: change.change, ...(change.detail ? { detail: change.detail } : {}) });
       if (!same(was.interactions ?? [], presentation.interactions ?? []))
-        changes.push({ kind: "page", name: `${screen.name} (${platform})`, change: "changed", detail: "links changed" });
+        changes.push({ ...item, change: "changed", detail: "links changed" });
     }
     for (const presentation of previous.presentations)
       if (!screen.presentations.some(({ id: other }) => other === presentation.id))
@@ -652,10 +845,23 @@ function pageChanges(before, after, names) {
 
 // --- links ------------------------------------------------------------------
 
-const linkText = (link) => `${link.on} → ${link.to ?? link.action}${link.to && link.action !== "navigate" ? ` (${link.action})` : ""}`;
+function linkText(link) {
+  const target = ({ to, toPlatform }) => `${to ?? "unknown"}${toPlatform ? ` (${toPlatform})` : ""}`;
+  return [
+    `${link.on} → ${link.to ? target(link) : link.url ?? link.action}${link.to && link.action !== "navigate" ? ` (${link.action})` : ""}`,
+    ...(link.result ? [`result: ${link.result}`] : []),
+    ...(link.outcomes ?? []).map(outcome => `result: ${outcome.label}=${target(outcome)}`),
+  ].join("; ");
+}
 
 function linkChanges(before, after, options = {}) {
   const changes = [];
+  const screens = screensOf(after);
+  const targetOf = source => {
+    const screen = screens.get(source.screenId);
+    const presentation = screen?.presentations.find(item => item.id === source.presentationId);
+    return presentation && { page: screen.name, platform: presentation.platform ?? presentation.name };
+  };
   const index = (links) => {
     const map = new Map();
     for (const link of links) {
@@ -673,8 +879,9 @@ function linkChanges(before, after, options = {}) {
     const name = `${link.page} (${link.platform})`;
     const added = is.filter((text) => !was.includes(text)), removed = was.filter((text) => !is.includes(text));
     const oldLink = (oldLinks.get(at) ?? [])[0], newLink = (newLinks.get(at) ?? [])[0];
-    for (const text of added) changes.push({ kind: "page", name, element: (newLink ?? link).element, change: "link added", detail: text });
-    for (const text of removed) changes.push({ kind: "page", name, element: (oldLink ?? link).element, change: "link removed", detail: text });
+    const target = targetOf(link);
+    for (const text of added) changes.push({ kind: "page", name, target, element: (newLink ?? link).element, change: "link added", detail: text });
+    for (const text of removed) changes.push({ kind: "page", name, target, element: (oldLink ?? link).element, change: "link removed", detail: text });
   }
   // An element renamed or moved keeps its links: a removed and an added link
   // with the same words on an element of the same name cancel out.
@@ -691,9 +898,9 @@ function linkChanges(before, after, options = {}) {
   const startKey = (start) => `${start.screenId}\0${start.presentationId}`;
   const oldStarts = new Set(old.starts.map(startKey)), newStarts = new Set(now.starts.map(startKey));
   for (const start of now.starts)
-    if (!oldStarts.has(startKey(start))) changes.push({ kind: "page", name: `${start.page} (${start.platform})`, change: "made a start" });
+    if (!oldStarts.has(startKey(start))) changes.push({ kind: "page", target: targetOf(start), name: `${start.page} (${start.platform})`, change: "made a start" });
   for (const start of old.starts)
-    if (!newStarts.has(startKey(start))) changes.push({ kind: "page", name: `${start.page} (${start.platform})`, change: "no longer a start" });
+    if (!newStarts.has(startKey(start))) changes.push({ kind: "page", target: targetOf(start), name: `${start.page} (${start.platform})`, change: "no longer a start" });
   return changes;
 }
 
@@ -783,7 +990,13 @@ export function designChanges(before, after, options = {}) {
   for (const set of sets.values())
     for (const variant of set.variants)
       for (const [id, node] of Object.entries(variant.nodes)) if (node.name && !partNames.has(id)) partNames.set(id, node.name);
+  const oldAssets = assetTable(before), newAssets = assetTable(after);
   const names = {
+    image: reference => {
+      if (!reference) return "none";
+      const key = `media\0${reference.assetId ?? reference}`;
+      return (newAssets.get(key) ?? oldAssets.get(key))?.asset.name ?? "unknown image";
+    },
     component: (reference) => sets.get(reference?.assetId)?.name ?? "none",
     // A nested copy's variant, by the axes of the component it places.
     variantOf: (reference, element, selection) => {
@@ -805,7 +1018,7 @@ export function designChanges(before, after, options = {}) {
   return [
     ...themeChanges(before, after, options),
     ...tokenChanges(before, after, options),
-    ...assetChanges(before, after),
+    ...assetChanges(oldAssets, newAssets),
     ...componentChanges(before, after, names),
     ...pageChanges(before, after, names),
     ...linkChanges(before, after, options),

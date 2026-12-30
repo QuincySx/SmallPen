@@ -3,7 +3,7 @@ import { sha256Hex, nodeRuntimeUuid } from "../canonical.mjs";
 import { attributeValue, createLineIndex, elementChildren, findElement, parseHtml } from "./html-parse.mjs";
 import { unquoteCss } from "./css-parse.mjs";
 import { createIdResolver, uuidFromKey } from "./ids.mjs";
-import { decodeElement, elementType, readText, seedGeometry, TRIGGER_ATTRIBUTES } from "./node-decode.mjs";
+import { bindTextToken, decodeElement, elementType, readText, seedGeometry, TRIGGER_ATTRIBUTES } from "./node-decode.mjs";
 import { parseInteraction, TRIGGERS } from "./interactions.mjs";
 import { createState, readClasses, textStyleOf, valueOf, visualFields } from "./style-slots.mjs";
 import { decodeTokensCss, resolveTokenValue } from "./tokens-codec.mjs";
@@ -13,6 +13,32 @@ import { childByName, deepPartPath, elementParts, namedChildren, nestHint, nodeP
 export { PLATFORM_SIZES } from "./package-decode/props.mjs";
 
 export { uuidFromKey } from "./ids.mjs";
+
+function indexMetas(html) {
+  const metas = [];
+  const collect = element => {
+    for (const child of elementChildren(element)) {
+      if (child.tag === "meta") metas.push(child);
+      collect(child);
+    }
+  };
+  if (html) collect(html);
+  return metas;
+}
+
+function declaredPackageId(metas) {
+  const meta = metas.findLast(item => attributeValue(item, "name") === "smallpen:package-id");
+  const id = meta && attributeValue(meta, "content");
+  return id && /^pkg_[A-Za-z0-9_-]+$/.test(id) ? id : undefined;
+}
+
+// History, rollback and the decoder must agree even when an editor moves
+// attributes or leaves an old package ID inside an HTML comment.
+export function packageIdFromIndex(index) {
+  if (!index) return undefined;
+  const { root } = parseHtml(asText(index));
+  return declaredPackageId(indexMetas(findElement(root, "html")));
+}
 
 // files: Map(path -> string | Uint8Array). options.inspectMedia(bytes,
 // path) -> { mimeType, width, height } | undefined (supplied by Node or the
@@ -60,7 +86,12 @@ export async function decodePackageFiles(files, options = {}) {
     else if (/^components\/[^/]+\.html$/.test(path)) componentFiles.push(path);
     else if (path.startsWith("assets/")) assetFiles.set(path, files.get(path));
     else if (path.startsWith("pages/") || path.startsWith("components/")) {
-      report(path, "unknown_file", "Pages are pages/<Module>/<Page>[.mobile|.tablet].html and components are components/<Name>.html", 0, "warning");
+      const hint = /\.css$/i.test(path)
+        ? "Ignored stylesheet. Move Token definitions to tokens.css at the package root."
+        : path.startsWith("pages/")
+          ? "Ignored page. Move it to pages/<Page>.html or pages/<Module>/<Page>.html. Use at most one module and only .desktop, .mobile or .tablet before .html."
+          : "Ignored component. Move it to components/<Name>.html with no subfolders.";
+      report(path, "unknown_file", hint, 0, "warning");
     } else {
       report(path, "unknown_file", "This file is not part of the package format and is ignored", 0, "warning");
     }
@@ -94,17 +125,10 @@ export async function decodePackageFiles(files, options = {}) {
       if (attr.name.startsWith("data-")) defaults.set(attr.name.slice(5), attr.value);
       else if (attr.name !== "lang") report("index.html", "unknown_attribute", `<html> does not take ${attr.name}`, attr.offset);
     }
-    const metas = [];
-    const collect = (element) => {
-      for (const child of elementChildren(element)) {
-        if (child.tag === "meta") metas.push(child);
-        collect(child);
-      }
-    };
-    if (html) collect(html);
+    const metas = indexMetas(html);
+    packageId = declaredPackageId(metas);
     for (const meta of metas) {
       const name = attributeValue(meta, "name");
-      if (name === "smallpen:package-id") packageId = attributeValue(meta, "content");
       if (name === "smallpen:default-page") defaultPage = attributeValue(meta, "content");
       if (name === "smallpen:color" || name === "smallpen:typography") {
         const color = name === "smallpen:color";
@@ -150,7 +174,7 @@ export async function decodePackageFiles(files, options = {}) {
         else report("index.html", "invalid_canvas", "smallpen:canvas needs a canvas name", meta.offset);
       }
     }
-    if (!packageId || !/^pkg_[A-Za-z0-9_-]+$/.test(packageId)) {
+    if (!packageId) {
       report("index.html", "missing_package_id", 'index.html needs <meta name="smallpen:package-id" content="pkg_…">', html?.offset ?? 0);
       packageId = "pkg_unknown";
     }
@@ -172,8 +196,13 @@ export async function decodePackageFiles(files, options = {}) {
   for (const set of decodedTokens.library.sets) {
     for (const token of set.tokens) if (!tokenIdByName.has(token.name)) tokenIdByName.set(token.name, token.id);
   }
-  const tokenRef = (name) => ({ assetId: tokenIdByName.get(name), packageId });
-  const tokenValue = (name) => resolveTokenValue(tokenTable, name, selection);
+  const activeThemes = [...selection].map(([group, option]) => `${group}/${option}`).join(", ");
+  const checkBindings = activeThemes && !decodedTokens.issues.some(issue => issue.severity === "error");
+  const tokenValues = new Map();
+  const tokenValue = (name) => {
+    if (!tokenValues.has(name)) tokenValues.set(name, resolveTokenValue(tokenTable, name, selection));
+    return tokenValues.get(name);
+  };
 
   // Assets: media referenced by <img>, fonts by @font-face.
   const blobs = new Map();
@@ -388,7 +417,14 @@ export async function decodePackageFiles(files, options = {}) {
       sizing: new Map(),
       tokenTable,
       tokenValue,
-      tokenRef,
+      tokenRef(name) {
+        if (checkBindings && tokenIdByName.has(name) && tokenValue(name) === undefined) {
+          ctx.warn("missing_theme_value",
+            `--${name} has no value under ${activeThemes}, so this binding uses the field default. Define the missing value in tokens.css.`,
+            ctx.currentElement?.offset);
+        }
+        return { assetId: tokenIdByName.get(name), packageId };
+      },
       issue: (code, message, offset, details) => report(file, code, message, offset, details?.severity ?? "error", details),
       warn: (code, message, offset) => report(file, code, message, offset, "warning"),
       ignore: (start, end, codes) => ignored.push({ file, start, end, codes }),
@@ -418,7 +454,11 @@ export async function decodePackageFiles(files, options = {}) {
       mediaRef: (src, element) => {
         const path = resolveRelative(file, src);
         if (!path || !assetFiles.has(path) || path.startsWith("assets/fonts/")) {
-          report(file, "missing_asset", `Image ${src} is not in assets/`, element.offset);
+          const asset = src.replace(/^(?:\.{1,2}\/)+/, "");
+          const message = assetFiles.has(asset) && !asset.startsWith("assets/fonts/")
+            ? `Image ${src} does not resolve from ${file}. Use "${"../".repeat(file.split("/").length - 1)}${asset}"`
+            : `Image ${src} is not in assets/`;
+          report(file, "missing_asset", message, element.offset);
           return undefined;
         }
         const reference = { path, element, value: undefined };
@@ -647,8 +687,8 @@ export async function decodePackageFiles(files, options = {}) {
         // shared element's.
         const text = readText(child, { issue: (code, message, offset) => report(file, code, message, offset) });
         const tokenText = attributeValue(child, "data-text");
-        if (tokenText !== undefined) textOverrides.set(target, { ...text, tokenText, offset: child.offset });
-        else if (text.text) textOverrides.set(target, { ...text, tokenText: undefined, offset: child.offset });
+        if (tokenText !== undefined || text.text) textOverrides.set(target, { ...text, element: child });
+        if (tokenText !== undefined && target.tag === "p") continue;
       }
       // A copy restated in a rule: its props and part overrides replace the
       // shared element's for these variants.
@@ -767,19 +807,17 @@ export async function decodePackageFiles(files, options = {}) {
       const state = readClasses(createState(), classAttr ? [{ value: classAttr.value, offset: classAttr.valueOffset }] : [], tokenTable, (code, message, offset = child.offset, details) => ctx.issue(code, message, offset, details));
       ctx.currentElement = child;
       const { fields, bindings } = visualFields(part.type, state, ctx);
+      const tokenText = part.type === "TEXT" ? attributeValue(child, "data-text") : undefined;
+      const boundParagraph = child.tag === "p" && tokenText !== undefined;
       if (part.type === "TEXT") {
         const textBindings = {};
         const style = textStyleOf(state, ctx, textBindings);
         if (Object.keys(style).length) fields.textStyle = { ...(part.textStyle ?? {}), ...style };
         Object.assign(bindings, textBindings);
-        const tokenText = attributeValue(child, "data-text");
         if (tokenText !== undefined) {
-          const tokenName = `string-${tokenText}`;
-          if (!tokenTable.has(tokenName)) ctx.issue("unknown_token", `data-text="${tokenText}": no Token --${tokenName}`, child.offset);
-          else {
-            fields.text = String(tokenValue(tokenName) ?? "");
-            bindings.text = tokenRef(tokenName);
-          }
+          // Inline tags belong to this paragraph and need no part names.
+          if (boundParagraph) readText(child, ctx);
+          bindTextToken(child, tokenText, ctx, fields, bindings);
         } else if (child.tag === "p") {
           const text = readText(child, ctx);
           if (text.text) fields.text = text.text;
@@ -800,7 +838,7 @@ export async function decodePackageFiles(files, options = {}) {
       if (visibleToken !== undefined) {
         const tokenName = `flag-${visibleToken}`;
         if (!tokenTable.has(tokenName)) ctx.issue("unknown_token", `data-visible="${visibleToken}": no Token --${tokenName}`, child.offset);
-        else bindings.visible = tokenRef(tokenName);
+        else bindings.visible = ctx.tokenRef(tokenName);
       }
       const interactions = [];
       for (const [attribute, trigger] of TRIGGER_ATTRIBUTES) {
@@ -822,7 +860,7 @@ export async function decodePackageFiles(files, options = {}) {
         if (OVERRIDABLE.has(field)) overrides[`${key}:${field}`] = value;
       }
       if (Object.keys(bindings).length) overrides[`${key}:tokenBindings`] = bindings;
-      if (!nestedCopy && elementChildren(child).length) {
+      if (!nestedCopy && !boundParagraph && elementChildren(child).length) {
         collectInstanceOverrides(child, partId, sourceNodes, component, overrides, prefix, ctx, copyPath, namedByText);
       }
     }
@@ -862,7 +900,10 @@ export async function decodePackageFiles(files, options = {}) {
         if (child.tag === "meta" || child.tag === "title") continue;
         if (child.tag === "link" && attributeValue(child, "rel") === "stylesheet") {
           const href = resolveRelative(entry.file, attributeValue(child, "href") ?? "");
-          if (href !== TOKENS_ENTRY) report(entry.file, "invalid_stylesheet", "A page links only tokens.css", child.offset);
+          if (href !== TOKENS_ENTRY) {
+            const expected = "../".repeat(entry.file.split("/").length - 1) + TOKENS_ENTRY;
+            report(entry.file, "invalid_stylesheet", `A page links only tokens.css. Use href="${expected}" or omit the link.`, child.offset);
+          }
           continue;
         }
         report(entry.file, "unknown_element", `<head> holds meta, title and the tokens.css link, not <${child.tag}>`, child.offset);

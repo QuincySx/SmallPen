@@ -38,6 +38,13 @@ export function flowLinks(snapshot, { foundation, libraries = [] } = {}) {
     const tree = instanceSourceTree(copy.instance, components);
     return tree.nodes[sourcePath] ? elementPath(tree.nodes, tree.rootId, sourcePath, { full: true }) : "element";
   };
+  const destinationOf = id => {
+    const target = snapshot.runtime?.reverseNodes?.[id];
+    const destination = target && byId.get(target.screenId);
+    if (!destination) return {};
+    const version = destination.presentations.find(({ id }) => id === target.presentationId);
+    return { to: destination.name, toScreenId: destination.id, toPlatform: version?.platform ?? version?.name };
+  };
   const starts = [], links = [];
   for (const { screen } of screens(snapshot))
     for (const presentation of screen.presentations) {
@@ -46,16 +53,18 @@ export function flowLinks(snapshot, { foundation, libraries = [] } = {}) {
         starts.push({ page: screen.name, platform, name: flow.name, screenId: screen.id, presentationId: presentation.id, flowId: flow.id });
       const add = (nodeId, element, list, sourcePath) => {
         for (const [index, native] of (list ?? []).entries()) {
-          const target = typeof native.destination === "string" ? snapshot.runtime?.reverseNodes?.[native.destination] : undefined;
-          const destination = target ? byId.get(target.screenId) : undefined;
-          const version = destination?.presentations.find(({ id }) => id === target.presentationId);
           links.push({
             page: screen.name,
             platform,
             element,
             on: native["event-type"],
             action: ACTION_NAMES[native["action-type"]] ?? native["action-type"],
-            ...(destination ? { to: destination.name, toScreenId: destination.id, toPlatform: version?.platform ?? version?.name } : {}),
+            ...destinationOf(native.destination),
+            ...(native.url ? { url: native.url } : {}),
+            ...(native.result ? { result: native.result } : {}),
+            ...(native.outcomes?.length ? {
+              outcomes: native.outcomes.map(({ label, destination }) => ({ label, ...destinationOf(destination) })),
+            } : {}),
             screenId: screen.id,
             presentationId: presentation.id,
             nodeId,

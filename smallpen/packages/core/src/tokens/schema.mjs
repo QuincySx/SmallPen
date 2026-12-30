@@ -1,5 +1,6 @@
 import { SMALLPEN_FORMAT_CAPABILITIES } from "../capabilities.mjs";
 import { isRecord } from "../internal.mjs";
+import { validFontSize } from "../text-units.mjs";
 
 export const TOKEN_TYPES = new Set([
   ...SMALLPEN_FORMAT_CAPABILITIES.canonicalPackage.tokenTypes,
@@ -21,7 +22,7 @@ export const TOKEN_VALUE_SHAPES = Object.freeze({
     example: "Source Sans Pro",
     shape: "string; only Source Sans Pro is bundled; other families need a file in assets/fonts/ and an @font-face rule",
   },
-  "font-size": { example: 16, shape: "number (px), not a string" },
+  "font-size": { example: 16, shape: "positive number (px)" },
   "font-weight": { example: 700, shape: "number or string" },
   "letter-spacing": { example: 0.5, shape: "number" },
   number: { example: 1.5, shape: "number" },
@@ -42,7 +43,7 @@ export const TOKEN_VALUE_SHAPES = Object.freeze({
   typography: {
     example: { fontFamily: "Source Sans Pro", fontSize: 24, fontWeight: 700, lineHeight: 1.3 },
     shape:
-      "{fontFamily: string, fontSize: number (px), fontWeight: number, lineHeight?: multiplier of fontSize (1.3 = 130%, not px), letterSpacing?: number (px)}",
+      "{fontFamily: string, fontSize: positive number (px), fontWeight: number, fontStyle?: 'italic', lineHeight?: multiplier of fontSize (1.3 = 130%, not px), letterSpacing?: number (px)}",
   },
 });
 
@@ -60,12 +61,15 @@ export function expectedValueText(type) {
     : "";
 }
 
-export function tokenAliasPath(value) {
-  if (typeof value !== "string") return null;
+// The native library stores references as "{name}". CSS can also quote
+// exactly that text, so only those literals carry a disambiguating flag.
+export function tokenAliasPath(value, token) {
+  if (typeof value !== "string" || token?.cssLiteral === true) return null;
   return /^\{([^{}]+)\}$/.exec(value)?.[1] ?? null;
 }
 
 export function tokenValueMatchesType(value, type) {
+  if (type === "font-size") return validFontSize(value);
   if (type === "color") {
     return (
       (typeof value === "string" && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(value)) ||
@@ -92,7 +96,6 @@ export function tokenValueMatchesType(value, type) {
       "border-radius",
       "dimension",
       "dimensions",
-      "font-size",
       "letter-spacing",
       "number",
       "rotation",
@@ -129,8 +132,7 @@ export function tokenValueMatchesType(value, type) {
     return (
       isRecord(value) &&
       typeof value.fontFamily === "string" &&
-      typeof value.fontSize === "number" &&
-      Number.isFinite(value.fontSize) &&
+      validFontSize(value.fontSize) &&
       typeof value.fontWeight === "number" &&
       Number.isFinite(value.fontWeight)
     );

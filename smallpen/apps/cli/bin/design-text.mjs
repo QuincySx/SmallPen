@@ -1,7 +1,8 @@
 // Component summaries, outlines, wireframes and variant differences as text.
 
-import { appliedTokenFields, asciiWireframe } from "@smallpen/core";
+import { appliedTokenFields, asciiWireframe, variantLabel } from "@smallpen/core";
 import { alphaText, instanceReference, readingOrder } from "./lib/design-helpers.mjs";
+import { textExcerpt, textPrefix } from "./lib/text.mjs";
 
 const CHANGE_LABELS = {
   cornerRadius: "radius",
@@ -173,7 +174,9 @@ function descendantTexts(node, projection) {
 // not read as text the design clips.
 function shortText(texts, limit = 60) {
   const text = texts.join(" / ");
-  return text.length > limit ? `"${text.slice(0, limit - 1)}…" (+${text.length - limit + 1} chars)` : `"${text}"`;
+  if (text.length <= limit) return `"${text}"`;
+  const { prefix, omitted } = textExcerpt(text, limit - 1);
+  return `"${prefix}…" (+${omitted} chars)`;
 }
 
 // Visual values written as literals: the places a Token could be bound.
@@ -356,15 +359,16 @@ export function variantDifferences(set, tokenPath) {
     ["stroke", (node) => `${node.strokes?.length ? `${node.strokes[0].width ?? 1}px ${paint(node.strokes)}` : "none"}${token(node, "stroke", "strokes.0")}`],
     ["opacity", (node) => `${node.opacity ?? 1}${token(node, "opacity")}`],
     ["visible", (node) => (node.visible === false ? "hidden" : "shown")],
-    ["text", (node) => (node.type === "TEXT" ? `"${String(node.text ?? "").slice(0, 40)}"${token(node, "text")}` : "")],
-    ["font", (node) => (node.textStyle ? `${node.textStyle.fontWeight ?? ""} ${node.textStyle.fontSize ?? ""}px${token(node, "typography")}`.trim() : "")],
-    ["size", (node) => `${Math.round(node.width ?? 0)}×${Math.round(node.height ?? 0)}`],
+    ["text", (node) => (node.type === "TEXT" ? `"${textPrefix(String(node.text ?? ""), 40)}"${token(node, "text")}` : "")],
+    ["font", (node) => (node.textStyle ? `${node.textStyle.fontStyle === "italic" ? "italic " : ""}${node.textStyle.fontWeight ?? ""} ${node.textStyle.fontSize ?? ""}px${token(node, "typography")}`.trim() : "")],
     ["radius", (node) => `${JSON.stringify(node.cornerRadius ?? 0)}${token(node, "cornerRadius")}`],
-    ["position", (node) => `${Math.round(node.x ?? 0)},${Math.round(node.y ?? 0)}`],
   ];
-  const label = (variant) => set.axes.map((axis) => `${axis.name}: ${variant.selection?.[axis.id]}`).join("; ");
+  const label = (variant) => variantLabel(set, variant);
   const base = pathsOf(main);
-  const lines = [`Variants: what each changes against ${label(main)}`];
+  const lines = [
+    `Layout measurements cover ${label(main)} only. To measure another variant, add --variant ${JSON.stringify(label(set.variants[1]))} or use its label below.`,
+    `Variants: what each changes against ${label(main)}`,
+  ];
   for (const variant of set.variants.slice(1)) {
     const parts = [];
     for (const [path, node] of pathsOf(variant)) {
@@ -375,9 +379,13 @@ export function variantDifferences(set, tokenPath) {
         continue;
       }
       const changed = fields.filter(([, show]) => show(node) !== show(before)).map(([field, show]) => `${field} ${show(node)}`);
+      // Stored geometry can be an estimate, especially for text and its
+      // containers. Only the selected variant went through native layout.
+      if (before.width !== node.width || before.height !== node.height) changed.push("size may differ");
+      if (before.x !== node.x || before.y !== node.y) changed.push("position may differ");
       if (changed.length) parts.push(`${name} ${changed.join(", ")}`);
     }
-    lines.push(`  ${label(variant)} — ${parts.join("; ") || "same as the first"}`);
+    lines.push(`  ${label(variant)} — ${parts.join("; ") || "no changes in the listed properties"}`);
   }
   return lines.join("\n");
 }

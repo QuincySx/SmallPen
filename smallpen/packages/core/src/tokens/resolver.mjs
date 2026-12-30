@@ -137,7 +137,7 @@ function contextualTokenValue(token, owner, byPath, cache) {
     const definition = contextualDefinition(current);
     chain.push({ definition, link: current });
     if (!definition.found) break;
-    const alias = tokenAliasPath(definition.value);
+    const alias = tokenAliasPath(definition.value, current);
     if (!alias) {
       value = definition.value;
       break;
@@ -187,7 +187,7 @@ function contextualTokenValue(token, owner, byPath, cache) {
     if (cache.traceSources) trace = {
       packageId: owner.productOverlay?.domain.tokens.get(link.id) === link
         ? owner.productOverlay.manifest.packageId : owner.manifest.packageId,
-      tokenId: link.id, path: link.path, alias: tokenAliasPath(definition.value),
+      tokenId: link.id, path: link.path, alias: tokenAliasPath(definition.value, link),
       rule: definition.rule, next: trace,
     };
     result = { ...definition, value: structuredClone(value),
@@ -412,6 +412,13 @@ function resolveInternal(
 
 export function resolveEffectiveToken(product, reference, options = {}) {
   return resolveInternal(product, reference, options).resolution;
+}
+
+// A projection reads many bindings from one fixed set of token libraries.
+// Keep indexes and alias values local to that call, never across edits.
+export function createTokenResolver(product, options) {
+  const cache = createResolutionCache();
+  return (reference) => resolveInternal(product, reference, options, cache).resolution;
 }
 
 export function listEffectiveTokens(product, options = {}) {

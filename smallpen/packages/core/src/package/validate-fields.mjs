@@ -1,6 +1,7 @@
 import { SMALLPEN_FORMAT_CAPABILITIES } from "../capabilities.mjs";
 import { fail } from "../errors.mjs";
 import { isTokenName, stableId } from "../internal.mjs";
+import { tokenAliasPath } from "../tokens/schema.mjs";
 import {
   APPLIED_TOKEN_ATTRIBUTES,
   BINDABLE_FIELDS,
@@ -214,6 +215,10 @@ export function validateTokenLibrary(value, entry) {
         `${tokenPath} must contain an object`,
       );
       for (const field of Object.keys(token)) {
+        if (
+          field === "cssLiteral" && entry === "tokens.css" && token.cssLiteral === true &&
+          (token.type === "string" || token.type === "font-family") && tokenAliasPath(token.value)
+        ) continue;
         if (
           !new Set(["description", "id", "name", "type", "value"]).has(field)
         ) {

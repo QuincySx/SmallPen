@@ -152,6 +152,23 @@ function renderSnapshot(snapshot) {
   };
 }
 
+// WASM keeps the first image uploaded for a UUID, even across render calls.
+// A package keeps its media UUID when a file is replaced. Version both the
+// upload and its paint references for WASM only, leaving evidence IDs stable.
+async function imageRequest(request) {
+  if (!request.images.length) return request;
+  const ids = new Map(await Promise.all(request.images.map(async image => [
+    image.id,
+    await stableRuntimeUuid(image.id, "render-image", hashBytes(image.svg ?? image.bytes)),
+  ])));
+  for (const { runtime } of [request.snapshot, ...request.snapshot.libraries]) {
+    runtime.media = Object.fromEntries(Object.entries(runtime.media).map(([key, id]) => [
+      key, ids.get(id) ?? id,
+    ]));
+  }
+  return { ...request, images: request.images.map(image => ({ ...image, id: ids.get(image.id) })) };
+}
+
 export async function renderAppProjection(product, projection, options = {}) {
   if (projection.fallbackUsed)
     throw new SmallPenError(
@@ -353,7 +370,7 @@ export async function renderAppProjection(product, projection, options = {}) {
           }
           return image;
         });
-      const result = engine.renderer.render(request);
+      const result = engine.renderer.render(await imageRequest(request));
       const bytes = result.bytes ?? new Uint8Array();
       const buffer = Buffer.from(bytes);
       const bounds = Object.fromEntries(

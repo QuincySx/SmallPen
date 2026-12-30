@@ -85,7 +85,16 @@ export function artifactDirectory({ create = false, validate = false } = {}) {
   }
   return paths.at(-1);
 }
-function realDestination(path) {
+export function checkOutputError(error, path) {
+  if (error.code === "ELOOP")
+    throw new SmallPenError("invalid_output_file", "The output path contains a symbolic link loop. Choose a regular file in a different directory.", { path: error.path ?? path });
+  if (["EACCES", "EPERM", "EROFS"].includes(error.code))
+    throw new SmallPenError("output_not_accessible",
+      "Choose a writable directory with readable, writable output files. Check permissions before retrying.",
+      { path: error.path ?? path, reason: error.code });
+}
+
+export function realDestination(path) {
   let ancestor = path;
   while (true) {
     try {
@@ -105,6 +114,20 @@ export function relativeDestination(directory, path) {
   if (!isAbsolute(child) && child !== ".." && !child.startsWith(`..${sep}`))
     return child.split(sep).join("/");
 }
+
+// Generated filenames use ASCII lowercase. A pre-existing entry may retain
+// another spelling, but distinct files on case-sensitive volumes must stay
+// distinct. Do not follow links or equate two hard-linked directory entries.
+export function outputEntryName(directory, name) {
+  const lower = name.replace(/[A-Z]/g, letter => letter.toLowerCase());
+  if (lower === name) return name;
+  const options = { bigint: true, throwIfNoEntry: false };
+  const target = lstatSync(join(directory, lower), options);
+  if (!target?.isFile() || target.nlink !== 1n) return name;
+  const entry = lstatSync(join(directory, name), options);
+  return entry?.dev === target.dev && entry.ino === target.ino ? lower : name;
+}
+
 function ownerAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -180,7 +203,7 @@ function cleanupTokenDirectory(directory, cutoff) {
 
 // Every invocation has unique names in one folder. Only expired recognized CLI
 // files are cleaned; caller-owned paths and unrelated files are never removed.
-export function beginArtifacts(_command, args = []) {
+export function beginArtifacts(command, args = []) {
   prefix = `smallpen-${Date.now()}-${randomUUID()}`;
   const root = directories()[0];
   for (const option of ["--output", "--inverse-out"]) {
@@ -188,7 +211,15 @@ export function beginArtifacts(_command, args = []) {
     if (index < 0 || !args[index + 1] || args[index + 1].startsWith("--"))
       continue;
     const path = resolve(args[index + 1]);
-    if (relativeDestination(root, path) !== undefined) {
+    let reserved;
+    try {
+      reserved = relativeDestination(root, path) !== undefined;
+    } catch (error) {
+      checkOutputError(error, path);
+      if (error.code !== "ENAMETOOLONG") throw error;
+      throw new SmallPenError("invalid_output_path", `The path is too long. Choose a shorter path for ${option}.`, { option });
+    }
+    if (reserved) {
       throw new SmallPenError(
         "reserved_output_path",
         "Choose a retained output path outside the CLI-managed temporary tree",
@@ -196,14 +227,15 @@ export function beginArtifacts(_command, args = []) {
       );
     }
   }
-  let directory;
   try {
-    directory = artifactDirectory({ validate: true });
+    const directory = artifactDirectory({ validate: true });
+    cleanupExpired(directory);
   } catch (error) {
-    if (error.code === "ENOENT") return;
+    // Version replies fit entirely on stdout. They remain available to
+    // diagnose a broken installation even if scratch cleanup cannot run.
+    if (error.code === "ENOENT" || command === "version") return;
     throw error;
   }
-  cleanupExpired(directory);
 }
 function artifactPrefix() {
   const directory = artifactDirectory({ create: true });

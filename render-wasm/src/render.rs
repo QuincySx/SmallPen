@@ -3697,11 +3697,7 @@ impl RenderState {
             Some(shadow.spread)
         };
 
-        let shadow_paint = shadows::shadow_mask_paint(
-            radius_to_sigma(shadow.blur),
-            image_silhouette,
-            shadow.spread,
-        );
+        let shadow_paint = shadows::shadow_mask_paint(shadow, 1.0, image_silhouette, shadow.spread);
         let layer_rec = skia::canvas::SaveLayerRec::default().paint(&shadow_paint);
 
         // blur=0 at high zoom: draw directly on DropShadows with geometric spread (no filter).

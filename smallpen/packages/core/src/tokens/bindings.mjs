@@ -1,5 +1,6 @@
 import { fail } from "../errors.mjs";
-import { resolveEffectiveToken } from "./resolver.mjs";
+import { currentTextUnits, resolveTextUnits, validFontSize } from "../text-units.mjs";
+import { createTokenResolver, resolveEffectiveToken } from "./resolver.mjs";
 import { appliedTokenFields, TOKEN_BINDING_FIELD_TYPES } from "./schema.mjs";
 
 function compatible(field, token) {
@@ -31,7 +32,7 @@ export function normalizedLayoutGap(value) {
   return gap;
 }
 
-function assign(node, field, value) {
+function assign(node, field, value, token) {
   const paddingSide = {
     paddingBottom: "p3",
     paddingLeft: "p4",
@@ -57,7 +58,9 @@ function assign(node, field, value) {
   // fill is the first fill's color, as the App applies a color Token; the
   // layers under it stay.
   if (field === "fill") {
-    node.fills = [{ color: value, type: "solid" }, ...(Array.isArray(node.fills) ? node.fills.slice(1) : [])];
+    const fill = { color: value, type: "solid" };
+    if (node.fills?.[0]?.opacity !== undefined) fill.opacity = node.fills[0].opacity;
+    node.fills = [fill, ...(Array.isArray(node.fills) ? node.fills.slice(1) : [])];
     return;
   }
   const side = { strokeWidthTop: "widthTop", strokeWidthRight: "widthRight", strokeWidthBottom: "widthBottom", strokeWidthLeft: "widthLeft" }[field];
@@ -116,9 +119,17 @@ function assign(node, field, value) {
     const own = new Set(node["typography-overrides"] ?? []);
     const style = Object.fromEntries(Object.entries(structuredClone(value)).filter(([key]) => !own.has(key)));
     node.textStyle = { ...(node.textStyle ?? {}), ...style };
+    // CSS type tokens replace the previous theme's entire shorthand.
+    if (token?.filePath === "tokens.css") {
+      for (const key of ["fontStyle", "lineHeight", "letterSpacing"])
+        if (!own.has(key) && value[key] === undefined) delete node.textStyle[key];
+    }
     return;
   }
   if (["fontFamily", "fontSize", "fontWeight"].includes(field)) {
+    // A numeric Token can be zero for a width, but not for a font size.
+    if (field === "fontSize" && !validFontSize(value))
+      fail("invalid_text_style", "Font size must be a positive number in pixels.", { field, nodeId: node.id });
     node.textStyle = { ...(node.textStyle ?? {}), [field]: value };
     return;
   }
@@ -228,7 +239,9 @@ export function applyEffectiveTokenBindings(nodeValue, product, options = {}) {
       (["itemSpacing", "cornerRadius"].includes(left) ? 0 : 1) - (["itemSpacing", "cornerRadius"].includes(right) ? 0 : 1),
   );
   for (const [field, reference] of bindings) {
-    const effective = resolveEffectiveToken(product, reference, options);
+    const effective = options.resolveToken
+      ? options.resolveToken(reference)
+      : resolveEffectiveToken(product, reference, options);
     if (!effective) {
       // A sparse CSS variable may be undefined for the selected option.
       // The decoded field can still contain the previous theme's value.
@@ -266,7 +279,19 @@ export function applyEffectiveTokenBindings(nodeValue, product, options = {}) {
         },
       );
     }
-    assign(node, field, effective.value);
+    assign(node, field, effective.value, effective.token);
+  }
+  const source = nodeValue.textStyle;
+  if (source?.lineHeightPx !== undefined || source?.letterSpacingEm !== undefined) {
+    // After every binding, including typography and individual overrides,
+    // the selected font size is final. Direct metric bindings still win.
+    const units = currentTextUnits(source);
+    const style = node.textStyle;
+    if (units.lineHeightPx === undefined || node.tokenBindings?.lineHeight) delete style.lineHeightPx;
+    else style.lineHeightPx = units.lineHeightPx;
+    if (units.letterSpacingEm === undefined || node.tokenBindings?.letterSpacing) delete style.letterSpacingEm;
+    else style.letterSpacingEm = units.letterSpacingEm;
+    resolveTextUnits(style, style);
   }
   return node;
 }
@@ -275,15 +300,13 @@ export function projectEffectiveSnapshot(product, options = {}) {
   const foundation = options.foundation;
   const libraries = options.libraries ?? [];
   const context = {};
+  const bindingOptions = { context, foundation, libraries };
+  bindingOptions.resolveToken = createTokenResolver(product, bindingOptions);
   const entries = structuredClone(product.entries);
   for (const entry of product.manifest.entries.screens) {
     for (const presentation of entries[entry].presentations) {
       for (const [nodeId, node] of Object.entries(presentation.nodes)) {
-        presentation.nodes[nodeId] = applyEffectiveTokenBindings(node, product, {
-          context,
-          foundation,
-          libraries,
-        });
+        presentation.nodes[nodeId] = applyEffectiveTokenBindings(node, product, bindingOptions);
       }
     }
   }
@@ -291,9 +314,7 @@ export function projectEffectiveSnapshot(product, options = {}) {
     for (const set of entries[entry].componentSets ?? []) {
       for (const variant of set.variants ?? []) {
         for (const [nodeId, node] of Object.entries(variant.nodes)) {
-          variant.nodes[nodeId] = applyEffectiveTokenBindings(node, product, {
-            context, foundation, libraries,
-          });
+          variant.nodes[nodeId] = applyEffectiveTokenBindings(node, product, bindingOptions);
         }
       }
     }

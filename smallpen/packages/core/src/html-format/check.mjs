@@ -4,6 +4,7 @@
 //         strict model validation runs last, on what the reader produced.
 
 import { loadPackageFromValues } from "../package.mjs";
+import { tokenAliasPath } from "../tokens/schema.mjs";
 import { decodePackageFiles } from "./package-decode.mjs";
 
 export async function checkPackageFiles(files, options = {}) {
@@ -72,13 +73,16 @@ export function tokenUseCounts(values) {
     if (value?.sets) {
       for (const set of value.sets)
         for (const token of set.tokens ?? []) {
-          const alias = typeof token.value === "string" ? /^\{([^{}]+)\}$/.exec(token.value) : null;
-          if (alias) count(alias[1]);
+          const alias = tokenAliasPath(token.value, token);
+          if (alias) count(alias);
         }
-    } else {
-      // A page file or a component file: each Token it uses counts once.
+      continue;
+    }
+    for (const owner of value?.componentSets ?? [value]) {
+      // A page spans platforms. A named component spans variants and can
+      // share its file with other components.
       const seen = new Set();
-      walk(value, seen);
+      walk(owner, seen);
       for (const name of seen) count(name);
     }
   }

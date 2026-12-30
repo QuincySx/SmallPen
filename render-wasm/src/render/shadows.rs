@@ -6,7 +6,6 @@ use crate::error::Result;
 use crate::get_resources;
 use crate::render::strokes;
 use crate::render::text;
-use crate::shapes::radius_to_sigma;
 use crate::shapes::{ParagraphBuilderGroup, Shadow, Shape, Stroke, StrokeKind, TextContent, Type};
 use crate::uuid::Uuid;
 use skia_safe::{self as skia, canvas::SaveLayerRec, Paint, Path, Rect};
@@ -133,7 +132,7 @@ pub(crate) fn render_direct_frame_drop_shadow(
     scale: f32,
 ) -> Result<()> {
     let margin = state.surfaces.margins().width as f32;
-    let sigma_device = radius_to_sigma(shadow.blur) * scale;
+    let sigma_device = shadow.sigma() * scale;
     if sigma_device <= margin / 3.0 {
         render_inline_frame_shadow(state, frame, shadow, scale)
     } else {
@@ -154,10 +153,16 @@ fn spread_inset(spread: f32) -> Option<f32> {
     Some(-spread).filter(|&s| s > 0.0)
 }
 
-/// Layer paint for a black shadow mask, blurred by `sigma`. An image mask
-/// keeps its alpha, so the paint tints it black and dilates it by `spread`:
-/// images have no outline to outset.
-pub(crate) fn shadow_mask_paint(sigma: f32, image_mask: bool, spread: f32) -> skia::Paint {
+/// Layer paint for a black shadow mask, using the same sigma as its bounds.
+/// An image mask keeps its alpha, so the paint tints it black and dilates it
+/// by `spread` because images have no outline to outset.
+pub(crate) fn shadow_mask_paint(
+    shadow: &Shadow,
+    sigma_scale: f32,
+    image_mask: bool,
+    spread: f32,
+) -> skia::Paint {
+    let sigma = shadow.sigma() * sigma_scale;
     let dilate = if spread < 0.0 {
         skia::image_filters::erode((-spread, -spread), None, None)
     } else if image_mask && spread > 0.0 {
@@ -183,8 +188,8 @@ pub(crate) fn shadow_mask_paint(sigma: f32, image_mask: bool, spread: f32) -> sk
     paint
 }
 
-fn blur_layer_paint(blur: f32, sigma_scale: f32) -> skia::Paint {
-    shadow_mask_paint(radius_to_sigma(blur) * sigma_scale, false, 0.0)
+fn blur_layer_paint(shadow: &Shadow, sigma_scale: f32) -> skia::Paint {
+    shadow_mask_paint(shadow, sigma_scale, false, 0.0)
 }
 
 fn draw_frame_shadow_rect(
@@ -293,7 +298,7 @@ fn render_inline_frame_shadow(
     scale: f32,
 ) -> Result<()> {
     let antialias = frame_shadow_antialias(state, frame, scale);
-    let layer_paint = blur_layer_paint(shadow.blur, 1.0);
+    let layer_paint = blur_layer_paint(shadow, 1.0);
     let draw_matrix = frame_shadow_draw_matrix(frame, shadow);
 
     {
@@ -349,7 +354,7 @@ fn render_cached_filter_frame_shadow(
         filter_h,
         state.options.blur_downscale_threshold,
     );
-    let layer_paint = blur_layer_paint(shadow.blur, blur_downscale);
+    let layer_paint = blur_layer_paint(shadow, blur_downscale);
     let layer_rec = skia::canvas::SaveLayerRec::default().paint(&layer_paint);
 
     let shadow_draw_matrix = frame_shadow_draw_matrix(frame, shadow);
@@ -605,6 +610,33 @@ pub fn render_text_shadows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_shadow_blur_respects_css_sigma_and_cache_bounds() {
+        let rect = Rect::from_xywh(20.0, 30.0, 100.0, 60.0);
+        let shadow = Shadow::new(
+            skia::Color::BLACK,
+            8.0,
+            0.0,
+            (0.0, 0.0),
+            crate::shapes::ShadowStyle::Drop,
+            false,
+        );
+        // An 8px CSS blur has sigma 4 and reaches 12px beyond each edge.
+        let cached = shadow_filter_bounds(&shadow, &rect, (0.0, 0.0)).unwrap();
+        assert_eq!(cached, rect.with_outset((12.0, 12.0)));
+        for (scale, reach) in [(1.0, 12.0), (0.5, 6.0)] {
+            let paint = blur_layer_paint(&shadow, scale);
+            let filter = paint.image_filter().expect("frame shadow blur");
+            assert_eq!(
+                filter.compute_fast_bounds(rect),
+                rect.with_outset((reach, reach))
+            );
+        }
+        assert!(blur_layer_paint(&Shadow::silhouette(), 1.0)
+            .image_filter()
+            .is_none());
+    }
 
     #[test]
     fn cached_shadow_retains_only_its_scaled_bounds() {

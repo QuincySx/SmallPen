@@ -8,8 +8,8 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants, readFileSync } from "node:fs";
+import { access, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 
@@ -18,16 +18,17 @@ import {
   fail,
   formatIssues,
   loadPackageFromValues,
+  packageIdFromIndex,
 } from "@smallpen/core";
 
 import { defaultHistoryCacheRoot, HISTORY_CACHE_IDLE_MS } from "./history-cache.mjs";
+import { readRegularFile } from "./fs-utils.mjs";
 import { inspectMedia } from "./media-inspect.mjs";
 
 const IGNORED_NAMES = new Set([".DS_Store", "Thumbs.db", "desktop.ini"]);
 const MAX_FILES = 20000;
 const MAX_TEXT_BYTES = 64 * 1024 * 1024;
 const MAX_SNAPSHOTS = 200;
-const PACKAGE_ID = /<meta\s+name=["']smallpen:package-id["']\s+content=["']([^"']+)["']/i;
 
 export function isTextPath(path) {
   return !path.startsWith("assets/") && /\.(?:html|css)$/i.test(path);
@@ -38,9 +39,10 @@ function sortedEntries(map) {
 }
 
 // Stats of every regular file: path -> { absolute, size, mtimeMs, ctimeMs, ino }.
-export async function statPackageFiles(packagePath) {
+export async function statPackageFiles(packagePath, directories) {
   const stats = new Map();
   const walk = async (directory, prefix) => {
+    directories?.add(directory);
     const entries = await readdir(directory, { withFileTypes: true });
     await Promise.all(entries.map(async (entry) => {
       if (IGNORED_NAMES.has(entry.name)) return undefined;
@@ -80,9 +82,7 @@ export async function readPackageFiles(packagePath) {
 }
 
 export function packageIdOf(files) {
-  const index = files.get("index.html");
-  if (!index) return undefined;
-  return PACKAGE_ID.exec(Buffer.from(index).toString("utf8"))?.[1];
+  return packageIdFromIndex(files.get("index.html"));
 }
 
 // The revision hashes every text file and every asset's content hash, so
@@ -117,11 +117,11 @@ export async function packageCacheDirectory(packagePath, packageId) {
   return join(defaultHistoryCacheRoot(), key);
 }
 
-async function readCacheFile(path, { expire = true } = {}) {
+async function cacheFileInfo(path) {
   try {
-    const info = await stat(path);
-    if (expire && Date.now() - info.mtimeMs > HISTORY_CACHE_IDLE_MS) return undefined;
-    return await readFile(path);
+    const info = await lstat(path);
+    if (!info.isFile()) throw new Error(`Expected a regular cache file: ${path}`);
+    return info;
   } catch (error) {
     if (error?.code === "ENOENT") return undefined;
     throw error;
@@ -130,15 +130,27 @@ async function readCacheFile(path, { expire = true } = {}) {
 
 async function writeCacheFile(path, bytes) {
   await mkdir(join(path, ".."), { recursive: true });
+  const prior = await cacheFileInfo(path);
+  if (prior) {
+    // A rename alone would replace even a read-only file.
+    if (!(prior.mode & 0o444) || !(prior.mode & 0o222)) throw new Error(`Cache is not writable: ${path}`);
+    await access(path, constants.R_OK | constants.W_OK);
+  }
   const temporary = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
-  await writeFile(temporary, bytes);
-  await rename(temporary, path);
+  try {
+    await writeFile(temporary, bytes, { flag: "wx", mode: prior ? prior.mode & 0o777 : 0o600 });
+    await rename(temporary, path);
+  } catch (error) {
+    if (error.code !== "EEXIST") await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
-async function readGzipJson(path) {
+async function readGzipJson(path, info) {
   try {
-    const bytes = await readCacheFile(path);
-    return bytes ? JSON.parse(gunzipSync(bytes).toString("utf8")) : undefined;
+    info ??= await cacheFileInfo(path);
+    if (!info || Date.now() - info.mtimeMs > HISTORY_CACHE_IDLE_MS) return undefined;
+    return JSON.parse(gunzipSync(await readRegularFile(path)).toString("utf8"));
   } catch {
     return undefined;
   }
@@ -149,7 +161,10 @@ async function readGzipJson(path) {
 export async function readIdentity(packagePath, packageId) {
   if (!packageId) return undefined;
   const rows = await readGzipJson(join(await packageCacheDirectory(packagePath, packageId), "identity.gz"));
-  return rows ? new Map(rows) : undefined;
+  if (!Array.isArray(rows) || !rows.every(row => Array.isArray(row) && row.length === 2 &&
+    typeof row[0] === "string" && typeof row[1] === "string")) return undefined;
+  const ids = new Map(rows);
+  return ids.size === rows.length ? ids : undefined;
 }
 
 export async function writeIdentity(packagePath, packageId, identity) {
@@ -171,11 +186,29 @@ function inspectMediaBytes(bytes) {
 
 const IMAGE_PATH = /\.(?:png|jpe?g|gif|webp|svg)$/i;
 
+export function validAssetFacts(facts) {
+  return typeof facts?.sha256 === "string" && /^[a-f0-9]{64}$/.test(facts.sha256) &&
+    Number.isSafeInteger(facts.byteLength) && facts.byteLength >= 0;
+}
+
+// Keep the first two columns compatible with older Map readers. Recompute
+// legacy or damaged rows from the file instead of trusting a plausible hash.
+function assetChecksum(path, facts) {
+  return createHash("sha256").update(JSON.stringify([path, facts])).digest("hex");
+}
+
+async function readAssetMemo(path) {
+  const rows = path && await readGzipJson(path);
+  if (!Array.isArray(rows) || rows.length > MAX_FILES) return new Map();
+  return new Map(rows.filter(row => Array.isArray(row) && row.length === 3 &&
+    typeof row[0] === "string" && validAssetFacts(row[1]) && row[2] === assetChecksum(row[0], row[1])));
+}
+
 // Asset facts (hash, size, image type and size) by path. A fact is reused
 // while the file's stat is unchanged; otherwise the file is read once.
 async function assetFacts(packagePath, packageId, stats, memo) {
   const cachePath = packageId ? join(await packageCacheDirectory(packagePath, packageId), "assets.gz") : undefined;
-  const stored = memo ?? new Map(cachePath ? (await readGzipJson(cachePath)) ?? [] : []);
+  const stored = memo ?? await readAssetMemo(cachePath);
   const facts = new Map();
   let changed = false;
   await Promise.all([...stats].map(async ([path, info]) => {
@@ -183,7 +216,8 @@ async function assetFacts(packagePath, packageId, stats, memo) {
     // not part of the package and never enter its revision or exports.
     if (isTextPath(path) || !path.startsWith("assets/")) return;
     const known = stored.get(path);
-    if (known && known.size === info.size && known.mtimeMs === info.mtimeMs && known.ino === info.ino) {
+    if (validAssetFacts(known) && known.size === info.size && known.byteLength === info.size &&
+        known.mtimeMs === info.mtimeMs && known.ctimeMs === info.ctimeMs && known.ino === info.ino) {
       facts.set(path, known);
       return;
     }
@@ -191,6 +225,7 @@ async function assetFacts(packagePath, packageId, stats, memo) {
     const entry = {
       size: info.size,
       mtimeMs: info.mtimeMs,
+      ctimeMs: info.ctimeMs,
       ino: info.ino,
       sha256: createHash("sha256").update(bytes).digest("hex"),
       byteLength: bytes.byteLength,
@@ -201,7 +236,8 @@ async function assetFacts(packagePath, packageId, stats, memo) {
   }));
   if (changed && cachePath) {
     try {
-      await writeCacheFile(cachePath, gzipSync(Buffer.from(JSON.stringify(sortedEntries(facts)))));
+      const rows = sortedEntries(facts).map(([path, entry]) => [path, entry, assetChecksum(path, entry)]);
+      await writeCacheFile(cachePath, gzipSync(Buffer.from(JSON.stringify(rows))));
     } catch {
       // A missing fact cache only costs a re-read next time.
     }
@@ -374,9 +410,20 @@ function cloneCachedSnapshot(cached) {
 // from memory; only changed packages are read and decoded again.
 export async function openSnapshot(packagePath, options = {}) {
   const draft = draftOverlay(packagePath);
-  const stats = await statPackageFiles(packagePath);
+  const directories = options.onScan ? new Set() : undefined;
+  const stats = await statPackageFiles(packagePath, directories);
+  options.onScan?.(stats, directories);
   const signature = statSignature(stats);
-  const cached = !options.identity && !draft && processCache.get(packagePath);
+  // The same daemon can serve callers with distinct persisted identity maps.
+  const historyRoot = defaultHistoryCacheRoot();
+  const prior = !options.identity && !draft && processCache.get(packagePath);
+  let cached = prior;
+  if (prior && prior.historyRoot !== historyRoot) {
+    // If tracking becomes unavailable, an open App still needs its current
+    // IDs to save. A new or different usable cache gets its own identity map.
+    const usable = await stat(historyRoot).then(info => info.isDirectory(), error => error.code === "ENOENT");
+    if (usable) cached = undefined;
+  }
   if (cached && cached.signature === signature) {
     cached.snapshot ??= await snapshotOfState(packagePath, cached.state, cached.textFiles, cached.assets);
     return cloneCachedSnapshot(cached);
@@ -395,7 +442,7 @@ export async function openSnapshot(packagePath, options = {}) {
   const assetPaths = new Map([...stats].map(([path, info]) => [path, info.absolute]));
   const { state, snapshot } = await decodeSnapshot(packagePath, sortedText, assets, { identity: options.identity, assetPaths });
   if (!options.identity && !draft) {
-    const entry = { signature, state, snapshot, textFiles: sortedText, assets, assetMemo: assets };
+    const entry = { signature, historyRoot, state, snapshot, textFiles: sortedText, assets, assetMemo: assets };
     processCache.set(packagePath, entry);
     return cloneCachedSnapshot(entry);
   }
@@ -406,7 +453,7 @@ export async function openSnapshot(packagePath, options = {}) {
 // process cache under the files' new stats, so the next read is free.
 export async function rememberCommittedState(packagePath, state, textFiles, assets) {
   const stats = await statPackageFiles(packagePath);
-  processCache.set(packagePath, { signature: statSignature(stats), state, textFiles, assets, assetMemo: assets });
+  processCache.set(packagePath, { signature: statSignature(stats), historyRoot: defaultHistoryCacheRoot(), state, textFiles, assets, assetMemo: assets });
 }
 
 export function forgetPackage(packagePath) {
@@ -439,17 +486,24 @@ export async function rememberPackageFiles(packagePath, files) {
   return revision;
 }
 
+// Repeated daemon reads share one text map. Revalidate a snapshot if it
+// changes on disk, or if the caller switches history directories.
+const verifiedRevisions = new WeakMap();
+
 // `changes --since` compares the files of a revision a caller saw with the
 // current ones. Text files are stored; assets by content hash.
 export async function rememberRevision(packagePath, packageId, revision, textFiles, assets = new Map()) {
   if (!packageId) return;
   const directory = join(await packageCacheDirectory(packagePath, packageId), "revisions");
   const target = join(directory, `${revision}.gz`);
-  try {
-    await stat(target);
-    return;
-  } catch {
-    // Not stored yet.
+  const info = await cacheFileInfo(target);
+  if (info && Date.now() - info.mtimeMs <= HISTORY_CACHE_IDLE_MS) {
+    const signature = `${target}\0${info.ino}\0${info.size}\0${info.ctimeMs}\0${info.mtimeMs}`;
+    if (verifiedRevisions.get(textFiles) === signature) return;
+    if (revisionFiles(await readGzipJson(target, info), packageId, revision)) {
+      verifiedRevisions.set(textFiles, signature);
+      return;
+    }
   }
   const record = [];
   for (const [path, bytes] of textFiles) record.push([path, Buffer.from(bytes).toString("utf8")]);
@@ -471,28 +525,44 @@ async function pruneRevisions(directory) {
   await Promise.all(dated.slice(0, dated.length - MAX_SNAPSHOTS).map(([name]) => rm(join(directory, name), { force: true })));
 }
 
-// The snapshot of a remembered revision. Assets whose content is still in
-// the package resolve to the current files; others are left out.
+function revisionFiles(rows, packageId, revision) {
+  if (!Array.isArray(rows) || rows.length > MAX_FILES) return undefined;
+  const textFiles = new Map();
+  const assets = new Map();
+  for (const entry of rows) {
+    if (!Array.isArray(entry) || entry.length !== 2) return undefined;
+    const [path, value] = entry;
+    if (typeof path !== "string" || path.includes("\0") || path.split("/").some(part => !part || part === "." || part === "..") ||
+        textFiles.has(path) || assets.has(path)) return undefined;
+    if (isTextPath(path) && typeof value === "string") textFiles.set(path, Buffer.from(value));
+    else if (path.startsWith("assets/") && validAssetFacts(value)) assets.set(path, value);
+    else return undefined;
+  }
+  if (packageIdOf(textFiles) !== packageId || packageRevision(textFiles, assets) !== revision) return undefined;
+  return { textFiles, assets };
+}
+
+// Verify the entire recorded revision before using it as a diff baseline.
+// Keep the metadata of removed assets so an old page can still be decoded.
 export async function openRevisionSnapshot(current, revision) {
   const packageId = current.manifest.packageId;
   if (!packageId || !/^[0-9a-f]{64}$/.test(revision)) return undefined;
   const directory = join(await packageCacheDirectory(current.locator, packageId), "revisions");
   const rows = await readGzipJson(join(directory, `${revision}.gz`));
-  if (!rows) return undefined;
-  const textFiles = new Map();
-  const assets = new Map();
-  for (const [path, value] of rows) {
-    if (typeof value === "string") textFiles.set(path, Buffer.from(value));
-    else assets.set(path, value);
-  }
+  const files = revisionFiles(rows, packageId, revision);
+  if (!files) return undefined;
+  const { textFiles, assets } = files;
   const byHash = new Map([...(current.assets ?? [])].map(([path, facts]) => [facts.sha256, path]));
   const assetPaths = new Map();
   for (const [path, facts] of assets) {
     const now = byHash.get(facts.sha256);
     if (now) assetPaths.set(path, join(current.locator, now));
-    else assets.delete(path);
   }
   const { snapshot } = await decodeSnapshot(current.locator, textFiles, assets, { revision, assetPaths });
+  // The decoder validates descriptors without reading bytes. Never let its
+  // lazy loader resolve a historical hash to a different file at that path.
+  for (const facts of assets.values())
+    if (!byHash.has(facts.sha256)) snapshot.blobs.delete(`blobs/${facts.sha256}`);
   return snapshot;
 }
 

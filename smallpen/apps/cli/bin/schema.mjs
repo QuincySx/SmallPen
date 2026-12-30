@@ -13,6 +13,7 @@ import { pageItems } from "./lib/output.mjs";
 import {
   COMMAND_GROUPS,
   PUBLIC_COMMANDS,
+  discoveryPath,
   groupDefinition,
   actionContract,
 } from "./command-tree.mjs";
@@ -134,7 +135,6 @@ const TOPICS = {
         name,
         purpose,
       })),
-      next: "smallpen schema command NAME --json",
     }),
     summary: "Command names and purposes; fetch one parameter schema at a time",
   },
@@ -152,6 +152,11 @@ const TOPICS = {
 // read commands and Token values.
 export const SCHEMA_TOPICS = Object.freeze(Object.keys(TOPICS));
 
+// The pointer on a command contract is for discovery and error recovery.
+// Once the caller has reached that schema it has no further destination.
+function commandSchema({ next: _next, ...contract }) {
+  return { topic: "command", ...contract };
+}
 
 export function schemaTopic(
   name,
@@ -165,28 +170,31 @@ export function schemaTopic(
     };
   }
   if (name === "command") {
+    [argument, action] = discoveryPath(argument, action);
     if (Object.hasOwn(COMMAND_GROUPS, argument)) {
-      if (groupDefinition(argument, action)) return { topic: name, ...helpTopic(argument, action) };
-      return { topic: name, ...actionContract(argument, action) };
+      if (groupDefinition(argument, action)) {
+        const group = helpTopic(argument, action);
+        return {
+          topic: name,
+          ...group,
+          nextOperations: group.actions.map(({ action }) =>
+            nextQuery(["schema", "command", argument, action, "--json"])),
+        };
+      }
+      return commandSchema(actionContract(argument, action));
     }
     if (action !== undefined)
       throw new SmallPenError(
         "unexpected_argument",
         `Unexpected command action: ${action}`,
       );
-    // Only public commands and the engines behind public actions have a
-    // schema; the engines of removed write commands are not part of the CLI.
-    const publicNames = new Set([
-      ...PUBLIC_COMMANDS.map(({ command }) => command),
-      ...Object.values(COMMAND_GROUPS).flatMap(({ actions }) => Object.values(actions).map(({ engine }) => engine)),
-    ]);
-    if (Object.hasOwn(COMMAND_CONTRACTS, argument ?? "") && !publicNames.has(argument)) {
+    if (Object.hasOwn(COMMAND_CONTRACTS, argument ?? "") && !PUBLIC_COMMANDS.some(({ command }) => command === argument)) {
       throw new SmallPenError("unknown_schema_command", `Unknown command: ${argument}`, {
         validCommands: PUBLIC_COMMANDS.map(({ command }) => command),
         nextOperations: [nextQuery(["schema", "commands", "--json"])],
       });
     }
-    return { topic: name, ...commandContract(argument) };
+    return commandSchema(commandContract(argument));
   }
   if (!SCHEMA_TOPICS.includes(name)) {
     const suggestion = suggestField(name, [...SCHEMA_TOPICS]);
@@ -219,7 +227,7 @@ export function schemaTopic(
       commands: page.items,
       page: page.page,
       nextOperations: [
-        ...(page.page.hasMore
+        ...(page.page.hasMore && page.items.length > 0
           ? [
               nextQuery([
                 "schema",
@@ -227,13 +235,13 @@ export function schemaTopic(
                 "--limit",
                 String(page.page.limit),
                 "--offset",
-                String(offset + page.page.limit),
+                String(offset + page.items.length),
                 ...(full ? ["--full"] : []),
                 "--json",
               ]),
             ]
           : []),
-        nextQuery(["schema", "command", "<name>", "--json"]),
+        ...page.items.map(({ name }) => nextQuery(["schema", "command", name, "--json"])),
       ],
     };
   }

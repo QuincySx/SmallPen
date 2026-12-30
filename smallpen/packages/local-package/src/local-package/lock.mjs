@@ -17,7 +17,7 @@ export async function resolvePackageRoot(locator) {
     fail("invalid_package_path", `Unable to open Package: ${error.message}`);
   }
   const packageInfo = await stat(packagePath);
-  if (!packageInfo.isDirectory() || !packagePath.endsWith(".smallpen")) {
+  if (!packageInfo.isDirectory() || !packagePath.toLowerCase().endsWith(".smallpen")) {
     fail(
       "invalid_package_path",
       "SmallPen Package must be a directory with the .smallpen extension",
@@ -73,7 +73,17 @@ async function abandonedWriteClaim(claimPath) {
   return claimOlderThan(claimPath, UNVERIFIED_CLAIM_STALE_MS);
 }
 
-function orderedWriteClaims(names) {
+const OUTPUT_CLAIM = /^\d{16}-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/;
+
+function outputLockConflict(lockPath) {
+  fail("invalid_output_directory", "The output lock contains unrelated files. Choose another directory.", { lockPath });
+}
+
+function orderedWriteClaims(names, outputLock) {
+  // Package locks support legacy owners. Export locks have no such legacy
+  // files, and the destination may contain unrelated user data.
+  if (outputLock && names.some(name => name !== "active" && !OUTPUT_CLAIM.test(name)))
+    outputLockConflict(outputLock);
   return names
     .filter((name) => name === "owner.json" || /^\d{16}-.+\.json$/.test(name))
     .sort((left, right) => {
@@ -112,7 +122,7 @@ async function releaseWriteClaim(activePath, claimName, claimPath, lockPath) {
 export async function acquireWriteLock(packagePath) {
   // Library and Foundation paths come from Package manifests: never create a
   // lock directory beside a path that cannot be a Package.
-  if (!packagePath.endsWith(".smallpen")) {
+  if (!packagePath.toLowerCase().endsWith(".smallpen")) {
     fail(
       "invalid_package_path",
       "SmallPen Package must be a directory with the .smallpen extension",
@@ -123,22 +133,43 @@ export async function acquireWriteLock(packagePath) {
     dirname(packagePath),
     `.${basename(packagePath)}.write-lock`,
   );
+  return acquireClaim(lockPath, packagePath);
+}
+
+// Export groups share a destination directory even when their filenames
+// overlap only in part. Use the same process ownership and recovery rules
+// as package writes, independently of the caller's history or temp cache.
+export async function withOutputDirectoryLock(directory, work) {
+  const lockPath = join(directory, ".smallpen-output.lock");
+  const release = await acquireClaim(lockPath);
+  try {
+    return await work();
+  } finally {
+    await release();
+  }
+}
+
+async function acquireClaim(lockPath, packagePath) {
   const ownerProcessIdentity = await currentProcessIdentity();
   const claimName = `${String(Date.now()).padStart(16, "0")}-${randomUUID()}.json`;
   const claimPath = join(lockPath, claimName);
   const activePath = join(lockPath, "active");
+  let created;
   try {
+    // The output filenames may fit while the longer claim path does not.
+    // Let the filesystem check it before creating any output directories.
+    if (!packagePath && !(await pathExists(lockPath))) await pathExists(claimPath);
     // A releasing writer removes the empty directory; if that happens between
     // mkdir and the claim, make it again.
     for (let attempt = 0; ; attempt += 1) {
       try {
-        await mkdir(lockPath, { recursive: true });
+        created = await mkdir(lockPath, { recursive: true });
         // Claims are read, written and removed by name inside the lock directory:
         // a symlink there (an archive can carry one) would aim that at any folder.
         if ((await lstat(lockPath)).isSymbolicLink()) {
           fail(
             "invalid_write_lock",
-            "Package write lock must be a directory, not a symlink",
+            "Write lock must be a directory, not a symlink",
             { lockPath, packagePath },
           );
         }
@@ -157,6 +188,12 @@ export async function acquireWriteLock(packagePath) {
       }
     }
   } catch (error) {
+    if (!packagePath && error?.code === "ENAMETOOLONG") {
+      if (created) await rmdir(lockPath).catch(() => {});
+      fail("invalid_output_path", "The output directory path is too long to lock. Choose a shorter --output path.", { path: dirname(lockPath) });
+    }
+    if (!packagePath && (UNWRITABLE_LOCATION_CODES.has(error?.code) || error?.code === "EEXIST"))
+      fail("invalid_output_directory", "Cannot lock the output directory for writing.", { lockPath, reason: error.message });
     if (!UNWRITABLE_LOCATION_CODES.has(error?.code)) throw error;
     fail(
       "package_not_writable",
@@ -176,14 +213,14 @@ export async function acquireWriteLock(packagePath) {
   const deadline = Date.now() + 30000;
   try {
     while (true) {
-      const claims = orderedWriteClaims(await readdir(lockPath));
+      const claims = orderedWriteClaims(await readdir(lockPath), !packagePath && lockPath);
       for (const name of claims) {
         const candidate = join(lockPath, name);
         if (candidate !== claimPath && await abandonedWriteClaim(candidate)) {
           await rm(candidate, { force: true });
         }
       }
-      const activeClaims = orderedWriteClaims(await readdir(lockPath));
+      const activeClaims = orderedWriteClaims(await readdir(lockPath), !packagePath && lockPath);
       if (activeClaims[0] === claimName) {
         try {
           await writeFile(activePath, JSON.stringify({ claimName }), { flag: "wx" });
@@ -191,19 +228,28 @@ export async function acquireWriteLock(packagePath) {
         } catch (error) {
           if (error?.code !== "EEXIST") throw error;
           const activeClaimName = await activeWriteClaim(activePath);
-          const activeClaimPath = activeClaimName
-            ? join(lockPath, activeClaimName)
-            : undefined;
-          if (
-            !activeClaimPath ||
-            !activeClaims.includes(activeClaimName) ||
-            await abandonedWriteClaim(activeClaimPath)
-          ) {
-            await rm(activePath, { force: true });
+          if (!activeClaimName) {
+            // An exclusive create is visible before its JSON has been written.
+            const info = await lstat(activePath).catch(error => {
+              if (error.code !== "ENOENT") throw error;
+            });
+            if (info && Date.now() - info.mtimeMs > 1000) {
+              if (!packagePath) outputLockConflict(lockPath);
+              if (!await activeWriteClaim(activePath)) await rm(activePath, { force: true });
+            }
+          } else {
+            if (!packagePath && !OUTPUT_CLAIM.test(activeClaimName)) outputLockConflict(lockPath);
+            // A writer may have joined the queue since the last directory read.
+            const present = activeClaims.includes(activeClaimName) || (await readdir(lockPath)).includes(activeClaimName);
+            if ((!present || await abandonedWriteClaim(join(lockPath, activeClaimName))) &&
+                await activeWriteClaim(activePath) === activeClaimName)
+              await rm(activePath, { force: true });
           }
         }
       }
       if (Date.now() >= deadline) {
+        if (!packagePath)
+          fail("output_locked", "Timed out waiting for another export to this directory.", { lockPath });
         fail(
           "package_write_locked",
           "Timed out waiting for another Package writer",
@@ -228,17 +274,13 @@ export async function lockTarget(locator) {
   }
 }
 
-const rememberedRevisions = new Set();
-
 // Each revision a caller reads is kept, so `changes --since` can compare
 // it with a later one, however the files changed in between.
 async function rememberSnapshot(snapshot) {
-  const key = `${snapshot.locator}\0${snapshot.revision}`;
-  if (rememberedRevisions.has(key)) return;
+  // rememberRevision checks the actual snapshot in this caller's cache.
+  // A daemon can switch caches and the history window can evict old files.
   try {
     await rememberRevision(snapshot.locator, snapshot.manifest.packageId, snapshot.revision, snapshot.files, snapshot.assets);
-    if (rememberedRevisions.size > 1024) rememberedRevisions.clear();
-    rememberedRevisions.add(key);
   } catch (error) {
     process.emitWarning(`Revision cache unavailable: ${error.message}`, { code: "SMALLPEN_HISTORY_CACHE_UNAVAILABLE" });
   }
@@ -277,7 +319,8 @@ export async function withPackageWriteLock(locator, work, { onReadOnly } = {}) {
   }
 }
 
-export async function openPackage(locator) {
+export async function openPackage(locator, { onScan } = {}) {
+  const read = (root) => openSnapshot(root, { onScan });
   const target = await lockTarget(locator);
   // Fast lock-free read when no writer or crash-recovery journal is present.
   if (
@@ -286,14 +329,14 @@ export async function openPackage(locator) {
     !(await pathExists(writeLockPath(target)))
   ) {
     const root = await resolvePackageRoot(target);
-    const snapshot = await openSnapshot(root);
+    const snapshot = await read(root);
     if (!draftOverlay(root)) await rememberSnapshot(snapshot);
     return snapshot;
   }
   return withPackageWriteLock(locator, async (root) => {
-    const snapshot = await openSnapshot(root);
+    const snapshot = await read(root);
     // A read with a draft laid over it is not a revision of the package.
     if (!draftOverlay(root)) await rememberSnapshot(snapshot);
     return snapshot;
-  }, { onReadOnly: openSnapshot });
+  }, { onReadOnly: read });
 }

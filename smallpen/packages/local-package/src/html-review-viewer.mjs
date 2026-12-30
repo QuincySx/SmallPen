@@ -44,6 +44,16 @@ function act(link){
  else if(link.action==="close-overlay")closeOverlay();
  else if(link.action==="open-url")window.open(link.url,"_blank","noopener");
 }
+const noBack="Back is unavailable. There is no previous page in this review.";
+const unavailable=link=>link.action==="prev-screen"&&cursor<=0;
+function updateStatus(){
+ const page=byId.get(history[cursor]);
+ const unresolved=data.unresolved.filter(issue=>issue.page===page.id);
+ const notes=[];
+ if(unresolved.length)notes.push(unresolved.length+" unresolved: "+[...new Set(unresolved.map(issue=>issue.reason))].join(", "));
+ if([page,overlay?.page].some(item=>item?.links.some(link=>link.status==="resolved"&&unavailable(link))))notes.push(noBack);
+ el("status").textContent=notes.join(" · ");
+}
 // Each source element has one hit area for all its pointer events.
 function hotspots(page,holder){
  const groups=new Map();
@@ -54,17 +64,19 @@ function hotspots(page,holder){
   groups.get(source).push(link);
  }
  for(const links of groups.values()){
+  const active=links.filter(link=>!unavailable(link));
   const pointer=links.find(link=>link.trigger!=="after-delay");
   const button=document.createElement("button"),r=(pointer||links[0]).region;
   button.style.left=(r.x/page.width*100)+"%";button.style.top=(r.y/page.height*100)+"%";
   button.style.width=(r.width/page.width*100)+"%";button.style.height=(r.height/page.height*100)+"%";
   if(!pointer){button.style.pointerEvents="none";button.tabIndex=-1}
+  button.disabled=!active.some(link=>link.trigger!=="after-delay");
   button.title=links.map(link=>{
-   const to=link.targetPage?byId.get(link.targetPage).name:link.action==="prev-screen"?"Back":link.action==="close-overlay"?"Close overlay":link.url||link.action;
+   const to=unavailable(link)?noBack:link.targetPage?byId.get(link.targetPage).name:link.action==="prev-screen"?"Back":link.action==="close-overlay"?"Close overlay":link.url||link.action;
    return link.name+" · "+link.trigger+" → "+to;
   }).join(" / ");
   button.setAttribute("aria-label",button.title);
-  for(const link of links)bindTrigger(button,link);
+  for(const link of active)bindTrigger(button,link);
   holder.append(button);
  }
 }
@@ -82,7 +94,10 @@ function bindTrigger(button,link){
  else if(link.trigger==="mouse-press")button.addEventListener("pointerdown",()=>act(link));
  else button.addEventListener("click",()=>act(link));
 }
-function closeOverlay(){el("overlay").replaceChildren();el("overlay").hidden=true;el("overlay").className="";overlay=null}
+function closeOverlay(){
+ el("overlay").replaceChildren();el("overlay").hidden=true;el("overlay").className="";
+ if(overlay){overlay=null;updateStatus()}
+}
 function openOverlay(link){
  const page=byId.get(link.targetPage),base=byId.get(history[cursor]);if(!page||!base)return;
  closeOverlay();
@@ -101,6 +116,7 @@ function openOverlay(link){
  box.onclick=event=>{if(event.target===box&&link.overlay?.closeOutside)closeOverlay()};
  if(link.trigger==="mouse-over")sheet.addEventListener("mouseleave",event=>{if(!(event.relatedTarget&&event.relatedTarget.hoverLink===link))closeOverlay()});
  overlay={link,page,sheet};
+ updateStatus();
 }
 function show(id,remember=true){
  const page=byId.get(id);if(!page)return;
@@ -114,8 +130,7 @@ function show(id,remember=true){
  for(const [kind,path] of Object.entries(page.artifacts)){const a=text("a",kind);a.href=path;el("artifacts").append(a)}
  el("hotspots").replaceChildren();
  hotspots(page,el("hotspots"));
- const unresolved=data.unresolved.filter(issue=>issue.page===id);
- el("status").textContent=unresolved.length?unresolved.length+" unresolved: "+[...new Set(unresolved.map(issue=>issue.reason))].join(", "):"";
+ updateStatus();
  for(const button of el("pages").querySelectorAll("button"))button.classList.toggle("active",button.dataset.page===id);
  window.history.replaceState(null,"","#"+id);
 }

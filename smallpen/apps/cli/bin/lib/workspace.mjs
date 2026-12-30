@@ -7,7 +7,9 @@ import {
   findPage,
   findPresentation,
   findVariant,
+  isTokenName,
   listEffectiveTokens,
+  listTokenDefinitions,
   listTokenThemes,
   projectComponentVariant,
   projectScreen,
@@ -18,6 +20,7 @@ import {
   variantLabel,
 } from "@smallpen/core";
 import { resolveWorkspace } from "@smallpen/local-package";
+import { cssTokenArgument, parameterInput } from "../command-contract.mjs";
 import { option, options } from "./args.mjs";
 import { packageOwners, screenById } from "./design-helpers.mjs";
 
@@ -25,8 +28,56 @@ export async function readableWorkspace(packagePath) {
   return (await resolveWorkspace(packagePath)).workspace;
 }
 
-export async function tokenWorkspace(packagePath, args = []) {
-  const workspace = await readableWorkspace(packagePath);
+// Only files that could contain design references affect Token use counts.
+// Keep every distinct correction, but bound the path examples in short replies.
+export function ignoredDesignWarning(issues = []) {
+  const hints = new Set();
+  const files = [];
+  let count = 0;
+  let remaining = 640;
+  for (const issue of issues) {
+    if (issue.code !== "unknown_file" || !/^(pages|components)\//.test(issue.file) || !/\.(html|css)$/i.test(issue.file)) continue;
+    hints.add(issue.message);
+    count++;
+    if (files.length >= 3) continue;
+    const size = Buffer.byteLength(JSON.stringify(issue.file));
+    if (size > remaining) continue;
+    remaining -= size;
+    files.push(issue.file);
+  }
+  if (!count) return undefined;
+  const more = files.length < count ? " Run smallpen check for all ignored paths." : "";
+  const message = [...hints].join(" ") + " Token use counts exclude ignored files." + more;
+  return { code: "unknown_file", count, files, message };
+}
+
+export function withIgnoredDesignError(error, issues) {
+  if (!(error instanceof SmallPenError)) return error;
+  const warning = ignoredDesignWarning(issues);
+  if (!warning) return error;
+  const details = { ...error.details };
+  if (details.warnings === undefined || Array.isArray(details.warnings))
+    details.warnings = [...(details.warnings ?? []), warning];
+  const message = error.message.replace(/\.$/, "");
+  return new SmallPenError(error.code, `${message}. ${warning.message}`, details);
+}
+
+// Read the original snapshot once. Its non-enumerable warnings do not survive
+// theme selection, and a second read could describe a different revision.
+export async function readWithDesignWarnings(packagePath, read) {
+  const resolution = await resolveWorkspace(packagePath);
+  const issues = resolution.workspace.product.warnings;
+  try {
+    const reply = await read(resolution.workspace, resolution);
+    const warning = ignoredDesignWarning(issues);
+    return warning ? { ...reply, warnings: [...(reply.warnings ?? []), warning] } : reply;
+  } catch (error) {
+    throw withIgnoredDesignError(error, issues);
+  }
+}
+
+export async function tokenWorkspace(packagePath, args = [], snapshot) {
+  const workspace = snapshot ?? await readableWorkspace(packagePath);
   const themes = options(args, "--theme");
   const defaults = defaultTokenWorkspace(workspace);
   const selected = selectTokenThemes(defaults, themes);
@@ -140,9 +191,59 @@ export function validationLabel(workspace, selection) {
   return named.element ? `${label} / ${named.element}` : label;
 }
 
+// Parse a complete reference before filtering, even when the workspace is
+// empty. Stripping individual delimiters could make a typo select real data.
+export function tokenSelector(value) {
+  if (value === undefined) return undefined;
+  const text = value.trim();
+  const css = /^var\(\s*(--[^()]+)\)$/.exec(text);
+  const name = /^\{([^{}]+)\}$/.exec(text)?.[1] ?? text;
+  if (css || text.startsWith("--")) {
+    const variable = cssTokenArgument(css?.[1] ?? text);
+    if (variable) return variable;
+  } else if (!name.startsWith("--") && isTokenName(name)) return name;
+  throw new SmallPenError(
+    "invalid_token_selector",
+    "Use a Token name or prefix with --token, such as color, color-ink, --color-ink, {color-ink} or var(--color-ink).",
+    { field: "token", option: "--token", received: parameterInput(value) },
+  );
+}
+
 // tokens.css names group with dashes (spacing-4 is under spacing).
 export function tokenUnder(path, prefix) {
-  return path === prefix || path.startsWith(`${prefix}-`) || path.startsWith(`${prefix}.`);
+  return prefix === undefined || path === prefix || path.startsWith(`${prefix}-`) || path.startsWith(`${prefix}.`);
+}
+
+// The resolver returns only values it could compute. Compare the selection
+// with the declared names before pagination so an inactive option or a broken
+// alias cannot disappear without an explanation.
+export function effectiveTokenSelection(workspace, { prefix, type, unused, context = {} } = {}) {
+  const { product, foundation, libraries } = workspace;
+  const matches = token => (!type || type === token.type) && tokenUnder(token.path, prefix) &&
+    (!unused || !unused.get(token.path));
+  const effective = listEffectiveTokens(product, { context, foundation, libraries });
+  const items = effective.filter(item => matches(item.token));
+  const resolved = new Set(items.map(item => item.token.path));
+  const missing = new Set();
+  for (const owner of packageOwners(workspace)) {
+    for (const token of owner.domain.tokens.values()) {
+      if (token.filePath !== "tokens.css" || (owner !== product && token.visibility !== "public")) continue;
+      if (matches(token) && !resolved.has(token.path)) missing.add(token.path);
+    }
+  }
+  if (!missing.size) return { items, effective };
+  const themes = listTokenThemes(product, foundation).filter(theme => theme.active).map(theme => theme.path);
+  const active = new Set();
+  for (const owner of packageOwners(workspace)) {
+    for (const { token, group, option } of listTokenDefinitions(owner)) {
+      if (missing.has(token.name) && (!group || themes.includes(`${group}/${option}`))) active.add(token.name);
+    }
+  }
+  const tokens = [...missing].sort();
+  const unresolved = [...active].sort();
+  const first = unresolved[0] ?? tokens[0];
+  const message = `--${first}${tokens.length > 1 ? ` and ${tokens.length - 1} more` : ""} ${tokens.length > 1 ? "have" : "has"} no value under ${themes.join(", ") || "the default theme"}. Check the active definitions and aliases in tokens.css.`;
+  return { items, effective, warning: { code: "missing_theme_value", tokens, themes, unresolved, message } };
 }
 
 // Each Token's value under the other theme options, where it differs.
@@ -183,10 +284,20 @@ export function componentElementForRead(workspace, owner, set, variant, element)
   return findElement(nodes, variant.rootId, element, set.name, { allowRoot: true });
 }
 
+// Element lookup resolves a single tree in both check and view --as issues.
+export function elementCheckScope(args, source) {
+  if (option(args, "--element") === undefined) return {};
+  if (source.presentations?.length > 1 && option(args, "--platform") === undefined)
+    return { scopeNote: "--element checks one page version. Use --platform to select another, or omit --element to check the whole page across versions." };
+  if (source.variants?.length > 1 && option(args, "--variant") === undefined)
+    return { scopeNote: "--element checks one component variant. Use --variant to select another, or omit --element to check every variant." };
+  return {};
+}
+
 // The IDs a page or component named as view names it stands for. With
-// every, a page without --platform means all its versions and a component
-// without --variant all its variants (validate); otherwise the main ones.
-export async function nameTargetArgs(packagePath, args, { every = false } = {}) {
+// every, check all versions or variants unless narrowed to a single
+// platform, variant or element. Element lookup needs one concrete tree.
+export async function resolveNamedTarget(packagePath, args, { every = false, snapshot } = {}) {
   const page = option(args, "--page");
   const component = option(args, "--component");
   const element = option(args, "--element");
@@ -200,16 +311,21 @@ export async function nameTargetArgs(packagePath, args, { every = false } = {}) 
   needs("--variant", "--component");
   if (element !== undefined && page === undefined && component === undefined)
     throw new SmallPenError("incomplete_view_target", "--element needs --page or --component");
-  const workspace = await readableWorkspace(packagePath);
+  const workspace = snapshot ?? await readableWorkspace(packagePath);
   if (page !== undefined) {
     const screen = findPage(workspace.product, page);
     const platform = option(args, "--platform");
-    if (every && platform === undefined && element === undefined) return ["--screen-id", screen.id, "--all"];
+    if (every && platform === undefined && element === undefined)
+      return { ids: ["--screen-id", screen.id, "--all"], target: { page: screen.name } };
     const presentation = findPresentation(screen, platform);
-    return [
-      "--screen-id", screen.id, "--presentation-id", presentation.id,
-      ...(element !== undefined ? ["--node-id", pageElementForRead(workspace, screen, presentation, element)] : []),
-    ];
+    return {
+      ids: [
+        "--screen-id", screen.id, "--presentation-id", presentation.id,
+        ...(element !== undefined ? ["--node-id", pageElementForRead(workspace, screen, presentation, element)] : []),
+      ],
+      target: { page: screen.name, platform: presentation.platform ?? presentation.name, ...(element !== undefined ? { element } : {}) },
+      ...(every ? elementCheckScope(args, screen) : {}),
+    };
   }
   if (component !== undefined) {
     const lookups = {
@@ -219,12 +335,21 @@ export async function nameTargetArgs(packagePath, args, { every = false } = {}) 
     const { owner, set } = findComponent(workspace.product, component, lookups);
     const owned = owner === workspace.product ? [] : ["--package-id", owner.manifest.packageId];
     const variantName = option(args, "--variant");
-    if (every && variantName === undefined && element === undefined) return ["--component-id", set.id, ...owned, "--all"];
+    const whole = variantName === undefined && element === undefined;
+    const ids = ["--component-id", set.id, ...owned];
+    const target = { component: set.name, ...(whole ? { variants: set.variants.length } : {}) };
+    if (every && whole) return { ids: [...ids, "--all"], target };
     const variant = findVariant(set, variantName);
-    return [
-      "--component-id", set.id, ...owned, "--variant-id", variant.id,
-      ...(element !== undefined ? ["--node-id", componentElementForRead(workspace, owner, set, variant, element)] : []),
-    ];
+    if (!whole) target.variant = variantLabel(set, variant);
+    ids.push("--variant-id", variant.id);
+    if (element !== undefined) {
+      ids.push("--node-id", componentElementForRead(workspace, owner, set, variant, element));
+      target.element = element;
+    }
+    return {
+      ids, target, ...(whole ? { sheet: { owner, set } } : {}),
+      ...(every ? elementCheckScope(args, set) : {}),
+    };
   }
-  return [];
+  return { ids: [] };
 }

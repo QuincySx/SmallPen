@@ -3,20 +3,17 @@
 // POS:    Read-only review export; navigation uses measured geometry only
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, realpath, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   canonicalJSON, findPage, findPresentation, pageFlowName,
   prototypeConnections, resolveCanvases, SmallPenError,
 } from "@smallpen/core";
 import { openPackage } from "./local-package.mjs";
+import { outputPackageRoot } from "./output-path.mjs";
 import { reviewDocument, reviewScript, reviewStyle } from "./html-review-viewer.mjs";
 
 const sha256 = value => createHash("sha256").update(value).digest("hex");
 const key = target => `${target.screenId}\0${target.presentationId}`;
-const within = (root, candidate) => {
-  const path = relative(root, candidate);
-  return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
-};
 const fail = (code, message, details) => { throw new SmallPenError(code, message, details); };
 
 // Resolve existing ancestors too: an output symlink must not bypass the
@@ -28,6 +25,29 @@ async function physicalPath(path) {
     const parent = dirname(path);
     if (parent === path) throw error;
     return resolve(await physicalPath(parent), relative(parent, path));
+  }
+}
+
+function invalidReviewDirectory(error, output) {
+  if (!error.syscall || error.code === "ELOOP") throw error;
+  fail("invalid_output_directory",
+    "Cannot prepare the HTML review directory. Choose a writable new or empty directory with --output.",
+    { output, path: error.path ?? output, reason: error.code });
+}
+
+async function claimReviewDirectory(output, details) {
+  const occupied = () => fail("review_output_exists",
+    "Choose a new or empty directory with --output. Existing files were neither replaced nor verified. Matching revisions alone cannot confirm a matching export.",
+    { output, ...details, artifactsVerified: false });
+  try {
+    await mkdir(output, { recursive: true });
+    if (!(await lstat(output)).isDirectory() || (await readdir(output)).length) occupied();
+    // Multiple exporters may have seen an empty directory. Only one can
+    // create pages, before rendering or publishing any review files.
+    await mkdir(join(output, "pages"));
+  } catch (error) {
+    if (error.code === "EEXIST") occupied();
+    invalidReviewDirectory(error, output);
   }
 }
 
@@ -57,6 +77,7 @@ export function htmlReviewTargets(product, { page, canvas, platform } = {}) {
       .map(presentation => ({ screen, presentation,
         screenId: screen.id, presentationId: presentation.id })));
   if (!targets.length) fail("empty_review", "The selected scope has no page versions");
+  if (platform !== undefined) scope.platform = targets[0].presentation.platform ?? targets[0].presentation.name;
   return { targets, scope };
 }
 
@@ -89,21 +110,38 @@ export async function exportHtmlReview(workspace, options, renderTarget) {
   const { product } = workspace;
   if (!options.output) fail("missing_review_output", "HTML export requires --output DIR");
   const selected = htmlReviewTargets(product, options);
-  const output = resolve(options.output), physical = await physicalPath(output);
+  const scale = options.scale ?? 1;
+  const output = resolve(options.output);
+  const physical = await physicalPath(output).catch(error => invalidReviewDirectory(error, output));
   const owners = [...new Set([product, workspace.foundation, ...(workspace.libraries ?? [])].filter(Boolean))];
+  const sources = new Map();
   for (const owner of owners) {
-    if (isAbsolute(owner.locator) && within(await physicalPath(owner.locator), physical))
-      fail("review_output_inside_package", "HTML output must be outside every source .smallpen Package", { output });
+    if (isAbsolute(owner.locator)) sources.set(await physicalPath(owner.locator), true);
   }
-  try {
-    const info = await lstat(output);
-    if (!info.isDirectory() || info.isSymbolicLink() || (await readdir(output)).length)
-      fail("review_output_exists", "HTML output must be a new or empty directory; existing files are never replaced", { output });
-  } catch (error) { if (error.code !== "ENOENT") throw error; }
-  await mkdir(join(output, "pages"), { recursive: true });
+  const packagePath = outputPackageRoot(join(physical, "index.html"), sources);
+  if (packagePath)
+    fail("review_output_inside_package", "HTML output must be outside every source .smallpen Package", { output, packagePath });
+  await claimReviewDirectory(output, {
+    currentRevision: product.revision, requestedScope: selected.scope, requestedScale: scale,
+  });
+  options.onWrite?.();
   const files = [];
+  const publish = async (name, data) => {
+    const path = join(output, name);
+    try {
+      await writeFile(path, data, { flag: "wx" });
+    } catch (error) {
+      if (!error.syscall) throw error;
+      const conflict = error.code === "EEXIST";
+      const cause = conflict ? "Another file appeared during HTML export." : "Cannot write the HTML review file.";
+      fail(conflict ? "review_output_conflict" : "review_write_failed",
+        `${cause} Inspect the incomplete review and retry with a new writable --output directory.`,
+        { output, path, reason: error.code });
+    }
+    options.onWrite?.(path);
+  };
   const write = async (path, data) => {
-    await writeFile(join(output, path), data, { flag: "wx" });
+    await publish(path, data);
     files.push({ path, sha256: sha256(data), bytes: Buffer.byteLength(data) });
   };
   const targetsByKey = new Map(selected.targets.map((target, index) => [key(target), { ...target, id: `page-${index + 1}` }]));
@@ -199,7 +237,7 @@ export async function exportHtmlReview(workspace, options, renderTarget) {
     const evidence = { ...result.evidence, packageId: product.manifest.packageId,
       revision: product.revision, layout: snapshot, snapshotId: snapshot.id,
       semanticTree: tree, selector: selection, renderHash: render.renderHash,
-      viewport: { width: render.width, height: render.height, scale: options.scale ?? 1 },
+      viewport: { width: render.width, height: render.height, scale },
       // The native links, with element ids, for tools that match them to
       // layout nodes; the manifest names elements.
       prototype: { starts: native.starts, links: native.connections, issues: native.issues } };
@@ -207,11 +245,14 @@ export async function exportHtmlReview(workspace, options, renderTarget) {
     await write(artifacts.spec, result.specification);
     await write(artifacts.wireframe, result.wireframe);
     await write(artifacts.evidence, canonicalJSON(evidence));
+    const issues = evidence.issues ?? [];
     pages.push({ id: target.id, name: target.screen.name, module: pageFlowName(target.screen),
       platform: target.presentation.platform ?? target.presentation.name,
       presentation: target.presentation.name,
       ...(target.screenId === product.manifest.defaultScreenId ? { default: true } : {}),
       selection: { themes: selection.themes }, viewport: snapshot.viewport, width: render.width, height: render.height, artifacts,
+      issueCount: issues.length, issueCodes: [...new Set(issues.map(issue => issue.code))],
+      checksComplete: evidence.coverage?.complete === true, skippedCount: evidence.coverage?.skipped?.length ?? 0,
       geometryStatus: snapshot.status, layoutHash: snapshot.hash, renderHash: render.renderHash, links });
   }
   // Snapshots are stable throughout the run. Refuse a review of a package
@@ -221,6 +262,9 @@ export async function exportHtmlReview(workspace, options, renderTarget) {
       fail("stale_review_export", "A source Package changed during HTML export; choose a new output directory and retry");
   const links = pages.flatMap(page => page.links);
   const invalidLinks = unresolved.filter(issue => issue.element && issue.code).length;
+  // The receipt points to a few examples. Each version's evidence holds
+  // the full inspection, separate from geometry and prototype links.
+  const affected = pages.filter(page => page.issueCount || !page.checksComplete);
   const manifest = { format: "smallpen-html-review", formatVersion: 1,
     entrypoint: "index.html",
     packageId: product.manifest.packageId, packageName: product.manifest.name, revision: product.revision,
@@ -230,10 +274,18 @@ export async function exportHtmlReview(workspace, options, renderTarget) {
       target.presentationId === product.entries[product.manifest.entries.screens.find(entry =>
         product.entries[entry].id === product.manifest.defaultScreenId)]?.basePresentationId)?.id
       ?? [...targetsByKey.values()].find(target => target.screenId === product.manifest.defaultScreenId)?.id,
-    scope: selected.scope, pages, starts, unresolved,
+    scope: selected.scope, scale, pages, starts, unresolved,
+    issueCount: pages.reduce((count, page) => count + page.issueCount, 0),
     coverage: { packagePageCount: product.manifest.entries.screens.length,
       pageCount: new Set([...targetsByKey.values()].map(target => target.screenId)).size, versionCount: pages.length,
       partialVersions: pages.filter(page => page.geometryStatus !== "resolved").length,
+      incompleteCheckVersions: pages.filter(page => !page.checksComplete).length,
+      skippedCount: pages.reduce((count, page) => count + page.skippedCount, 0),
+      affectedVersions: affected.length,
+      inspectionExamples: affected.slice(0, 3).map(page => ({
+        page: page.name, platform: page.platform, issueCodes: page.issueCodes.slice(0, 3),
+        checksComplete: page.checksComplete, evidence: page.artifacts.evidence,
+      })),
       combinations: 1, linkCount: links.length + invalidLinks,
       resolvedLinks: links.filter(link => link.status === "resolved").length,
       unresolvedLinks: links.filter(link => link.status === "unresolved").length + invalidLinks,
@@ -246,10 +298,10 @@ export async function exportHtmlReview(workspace, options, renderTarget) {
   await write("review.js", reviewScript);
   // The manifest lists every asset hash. The entry point is the final write,
   // so a render or disk error cannot publish a seemingly complete review.
-  await writeFile(join(output, "manifest.json"), canonicalJSON(manifest), { flag: "wx" });
-  await writeFile(join(output, "index.html"), reviewDocument(manifest), { flag: "wx" });
+  await publish("manifest.json", canonicalJSON(manifest));
+  await publish("index.html", reviewDocument(manifest));
   options.progress?.({ type: "html-export-progress", event: "finished", total: pages.length, completed: pages.length });
   return { packageId: manifest.packageId, revision: manifest.revision, output,
     indexPath: join(output, "index.html"), manifestPath: join(output, "manifest.json"),
-    coverage: manifest.coverage, scope: selected.scope };
+    issueCount: manifest.issueCount, coverage: manifest.coverage, scope: manifest.scope, scale };
 }

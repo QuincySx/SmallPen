@@ -5,7 +5,7 @@ import { prepareFontFiles } from "./font-convert.mjs";
 import { acquireWriteLock, lockTarget, openPackage, openPackageUnlocked, resolvePackageRoot } from "./local-package/lock.mjs";
 import { recoverInterruptedCommit, removeAbandonedCommitFiles } from "./local-package/journal.mjs";
 import { batchIdentityHash, batchOperationsHash, cachedBatchResult, currentRevisionReader, hashCanonical, readBatchLedger, recordedBatchReplay, serializeBatchLedger, writeBatchLedger } from "./local-package/ledger.mjs";
-import { BATCH_HISTORY_LIMITS, UNREADABLE_BATCH_LEDGER } from "./local-package/constants.mjs";
+import { UNREADABLE_BATCH_LEDGER } from "./local-package/constants.mjs";
 import { applyOperationBatchLocked } from "./local-package/batch-apply.mjs";
 export { BATCH_HISTORY_LIMITS } from "./local-package/constants.mjs";
 export { openPackage, withPackageWriteLock } from "./local-package/lock.mjs";
@@ -22,10 +22,6 @@ export async function readBatchHistory(locator) {
   try {
     if (release) await recoverInterruptedCommit(resolvedPackagePath);
     const ledger = await readBatchLedger(resolvedPackagePath, { migrate: Boolean(release) });
-    if (ledger[UNREADABLE_BATCH_LEDGER])
-      fail("batch_history_unavailable", "The history cannot be read; its original file is preserved", {
-        ledgerPath: ledger[UNREADABLE_BATCH_LEDGER].path, ...BATCH_HISTORY_LIMITS,
-      });
     return Object.entries(ledger)
     .map(([batchId, entry]) => ({
       affectedIds: entry?.result?.affectedIds ?? [],
@@ -87,7 +83,8 @@ export async function applyOperationBatch(locator, batch, options = {}) {
     await recoverInterruptedCommit(packagePath);
     const resolvedPackagePath = await resolvePackageRoot(packagePath);
     await removeAbandonedCommitFiles(resolvedPackagePath);
-    const ledger = await readBatchLedger(resolvedPackagePath);
+    // Only a saving writer can archive an unreadable file before replacing it.
+    const ledger = await readBatchLedger(resolvedPackagePath, { recoverUnreadable: true });
     let result = await recordedBatchReplay(
       ledger,
       batch,

@@ -108,10 +108,85 @@ test("view by name draws sheets and pages as wireframes and PNGs", async () => {
   assert.ok(pages.items.every(({ output }) => output.endsWith(".png")));
 });
 
+test("full evidence preserves the same detailed specification and instance wireframe as view", async () => {
+  const { path, root } = await designed();
+  const target = [path, "--page", "Tasks / Board", "--full", "--stdout", "--json"];
+  const spec = await run(["view", ...target, "--as", "spec"]);
+  const wire = await run(["view", ...target, "--as", "wireframe"]);
+  const evidence = ["export", ...target, "--format", "png", "--evidence"];
+  const inline = await run([...evidence, "--base64"]);
+  const saved = await run([...evidence, "--output", join(root, "expanded.png")]);
+  assert.equal(inline.specification, spec.text);
+  assert.equal(inline.wireframe, wire.text);
+  assert.equal(await readFile(saved.specPath, "utf8"), spec.text);
+  assert.equal(await readFile(saved.wireframePath, "utf8"), wire.text);
+  const plain = await run(["export", ...target, "--format", "wireframe"]);
+  assert.ok((await readFile(plain.output, "utf8")).endsWith(wire.text + "\n"));
+});
+
+test("a component export renders the same variants as its preview and respects output flags", async () => {
+  const { root, path } = await designed();
+  const target = [path, "--component", "Button"];
+  const args = ["export", ...target, "--json"];
+  const png = join(root, "variants.png");
+  const sheet = await run(["view", ...target, "--as", "png", "--json"]);
+  const image = await run([...args, "--format", "png", "--output", png]);
+  assert.deepEqual(image.target, sheet.target);
+  assert.equal(image.preview.components[0].shownVariants, 4);
+  assert.equal(image.renderHash, sheet.renderHash);
+  assert.deepEqual(await readFile(png), await readFile(sheet.output));
+  const retry = await run([...args, "--format", "png", "--output", png]);
+  assert.equal(retry.writeState, "unchanged");
+  const wire = await run([...args, "--format", "wireframe"]);
+  assert.equal(wire.preview.components[0].shownVariants, 4);
+  for (const option of ["--base64", "--evidence"]) {
+    const { error } = await run([...args, "--format", "wireframe", option, "--output", png], 1);
+    assert.equal(error.code, "missing_png_format");
+    assert.equal(error.writeState, "not-applied");
+    assert.deepEqual(await readFile(png), await readFile(sheet.output));
+  }
+});
+
+test("empty variant conditions cannot select a default or overwrite a file", async () => {
+  const { root, path } = await designed();
+  const output = join(root, "keep.txt");
+  await writeFile(output, "keep");
+  for (const command of ["view", "check", "export"]) {
+    const extra = command === "export" ? ["--format", "spec", "--output", output]
+      : command === "check" ? ["--render"] : [];
+    const result = await run([command, path, "--component", "Button", "--variant", "; , ;", ...extra, "--json"], 1);
+    assert.equal(result.error.code, "invalid_option_value");
+    assert.equal(await readFile(output, "utf8"), "keep");
+  }
+});
+
+test("export reports the measured combination for explicit and default component choices", async () => {
+  const { path } = await designed();
+  const args = ["export", path, "--component", "Button", "--json", "--stdout"];
+  const variant = await run([...args, "--variant", "secondary", "--format", "spec"]);
+  assert.equal(variant.target.variant, "Style: secondary; Size: md");
+  const element = await run([...args, "--element", "Label", "--format", "png", "--evidence", "--base64"]);
+  assert.equal(element.target.variant, "Style: primary; Size: md");
+  assert.equal(element.target.element, "Label");
+  const issues = await run(["view", path, "--component", "Button", "--element", "Label", "--as", "issues", "--json"]);
+  assert.equal(issues.checked, 1);
+  assert.equal(issues.target.variant, element.target.variant);
+  const check = ["check", path, "--render", "--component", "Button", "--variant", "secondary"];
+  const report = await run([...check, "--json"]);
+  assert.equal(report.render.target.variant, variant.target.variant);
+  const text = spawn(process.execPath, [cli.pathname, ...check]);
+  let stdout = "";
+  text.stdout.on("data", (chunk) => (stdout += chunk));
+  assert.equal(await new Promise((resolve) => text.once("close", resolve)), 0);
+  assert.match(stdout, /Style: secondary; Size: md/);
+});
+
 test("view by name lists issues by name and names what it cannot find", async () => {
   const { path } = await designed();
   const issues = await run(["view", path, "--as", "issues", "--json"]);
-  assert.equal(issues.checked, 2);
+  assert.equal(issues.checkedGroups, 2);
+  assert.equal(issues.checked, 5);
+  assert.equal(issues.checked, issues.coverage.targetCount);
   assert.equal(issues.issueCount, 0, "variants are measured one by one, so no label overflows");
   assert.ok(!JSON.stringify(issues).includes("nodeId"));
   const page = await run(["view", path, "--page", "Nope", "--json"], 1);
@@ -175,6 +250,39 @@ test("batch PNG output rejects a file as its directory", async (t) => {
   assert.equal(await readFile(file, "utf8"), "keep");
 });
 
+test("filtered page PNGs report older numbered files without removing them or flagging other batches", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "smallpen-filtered-pages-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "demo.smallpen");
+  await cp((await designed()).path, path, { recursive: true });
+  await writeFile(join(path, "pages/Small.mobile.html"), pageHtml('<body class="w-[240px] h-[140px]"></body>'));
+  const output = join(root, "pages");
+  const args = ["view", path, "--pages", "--as", "png", "--output", output, "--json"];
+  const first = await run([...args, "--limit", "1"]);
+  const second = await run([...args, "--limit", "1", "--offset", "1"]);
+  assert.equal(second.warnings, undefined);
+  assert.equal((await run([...args, "--limit", "1"])).warnings, undefined);
+  const previous = second.items[0].output;
+  const saved = await readFile(previous);
+  assert.notEqual(first.items[0].output, previous);
+  await writeFile(join(output, "photo.png"), "user image");
+  await writeFile(join(output, "page-003.png"), "user image");
+  await writeFile(join(output, "page-00003.png"), "user image");
+  await mkdir(join(output, "page-0003.png"));
+  const filtered = [...args, "--platform", "mobile"];
+  const subset = await run(filtered);
+  assert.deepEqual(subset.items.map(({ page }) => page), ["Small (mobile)"]);
+  assert.equal(subset.warnings?.[0]?.code, "unselected_page_files");
+  assert.deepEqual(subset.warnings[0].files, [previous]);
+  const retry = await run(filtered);
+  assert.equal(retry.writeState, "unchanged");
+  assert.deepEqual(retry.warnings, subset.warnings);
+  const count = await run([...filtered, "--limit", "0"]);
+  assert.equal(count.warnings, undefined);
+  assert.equal(count.changedFileCount, 0);
+  assert.deepEqual(await readFile(previous), saved);
+});
+
 test("page text lists only the selected platform and uses its own outline", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "smallpen-page-platform-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -191,4 +299,10 @@ test("page text lists only the selected platform and uses its own outline", asyn
   const absent = await run(["view", path, "--pages", "--platform", "tablet"]);
   assert.equal(absent.target.pages, 0);
   assert.equal(absent.text, "(no pages)");
+  assert.equal(absent.warnings?.[0]?.code, "unknown_platform");
+  assert.equal(absent.warnings[0].platform, "tablet");
+  assert.deepEqual(absent.warnings[0].platforms, ["desktop", "mobile"]);
+  const invalid = await run(["view", path, "--pages", "--platform", "tablet", "--as", "png"], 1);
+  assert.equal(invalid.error.code, "unknown_platform");
+  assert.deepEqual(invalid.error.details.platforms, absent.warnings[0].platforms);
 });

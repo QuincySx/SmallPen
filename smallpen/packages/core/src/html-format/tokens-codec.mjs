@@ -3,12 +3,16 @@
 // POS:    tokens.css <-> token sets + themes. :root is the base set; each
 //         :root[data-group="option"] block is one theme option.
 
-import { parseTokensCss, quoteCss, splitCssValue, unquoteCss } from "./css-parse.mjs";
+import { tokenAliasPath } from "../tokens/schema.mjs";
+import { validFontSize } from "../text-units.mjs";
+import { parseTokensCss, quoteCss, unquoteCss } from "./css-parse.mjs";
 import { derivedId } from "./ids.mjs";
+import { tokenAliasCycles } from "./token-aliases.mjs";
 import {
-  formatLength,
-  formatNumber,
+  colorOpacityHint,
   formatShadow,
+  formatTokenLength,
+  formatTokenNumber,
   normalizeHex,
   parseLength,
   parseShadow,
@@ -30,34 +34,28 @@ function issueAt(issues, code, message, offset, severity = "error") {
   issues.push({ code, message, offset, severity });
 }
 
+function parseFontFamily(text) {
+  const quoted = unquoteCss(text);
+  if (quoted !== undefined) return quoted.trim() ? quoted : undefined;
+  return /^-?[\p{L}_][\p{L}\p{M}\d_\s-]*$/u.test(text)
+    ? text.replace(/\s+/g, " ") : undefined;
+}
+
 // Parses a CSS font shorthand: [italic] [weight] size[/line-height] family.
 function parseFontShorthand(text) {
-  const parts = splitCssValue(text);
-  let index = 0;
-  const value = {};
-  if (parts[index] === "normal" || parts[index] === "italic") {
-    if (parts[index] === "italic") value.fontStyle = "italic";
-    index += 1;
-  }
-  if (/^\d{3}$/.test(parts[index] ?? "")) {
-    value.fontWeight = Number(parts[index]);
-    index += 1;
-  }
-  const sizePart = parts[index];
-  if (!sizePart) return undefined;
-  const [sizeText, lineText] = sizePart.split("/");
+  const match = /^(?:(normal|italic)\s+)?(?:(\d{3})\s+)?(\d+(?:\.\d+)?px)(?:\s*\/\s*(\d+(?:\.\d+)?))?\s+(.+)$/s.exec(text);
+  if (!match) return undefined;
+  const [, style, weight, sizeText, lineText, familyText] = match;
+  const fontWeight = Number(weight ?? 400);
   const fontSize = parseLength(sizeText);
-  if (!fontSize) return undefined;
-  value.fontSize = fontSize;
+  const fontFamily = parseFontFamily(familyText);
+  if (!validFontSize(fontSize) || !fontFamily || fontWeight < 100 || fontWeight > 950) return undefined;
+  const value = { fontFamily, fontSize, fontWeight };
+  if (style === "italic") value.fontStyle = "italic";
   if (lineText !== undefined) {
-    if (!/^\d+(?:\.\d+)?$/.test(lineText)) return undefined;
     value.lineHeight = Number(lineText);
+    if (!Number.isFinite(value.lineHeight) || value.lineHeight <= 0) return undefined;
   }
-  index += 1;
-  const familyText = parts.slice(index).join(" ");
-  if (!familyText || familyText.includes(",")) return undefined;
-  value.fontFamily = unquoteCss(familyText) ?? familyText;
-  value.fontWeight ??= 400;
   return value;
 }
 
@@ -66,7 +64,7 @@ function formatFontShorthand(value) {
   if (value.fontStyle === "italic") parts.push("italic");
   parts.push(String(value.fontWeight ?? 400));
   parts.push(
-    `${formatLength(value.fontSize)}${value.lineHeight !== undefined ? `/${formatNumber(value.lineHeight)}` : ""}`,
+    `${formatTokenLength(value.fontSize)}${value.lineHeight !== undefined ? `/${formatTokenNumber(value.lineHeight)}` : ""}`,
   );
   parts.push(quoteCss(value.fontFamily ?? "Source Sans Pro"));
   return parts.join(" ");
@@ -91,12 +89,14 @@ function decodeTokenValue(type, text) {
     }
     case "typography": {
       const value = parseFontShorthand(text);
-      if (!value) return undefined;
-      delete value.fontStyle;
-      return { value };
+      return value ? { value } : undefined;
+    }
+    case "font-size": {
+      const value = parseLength(text);
+      return validFontSize(value) ? { value } : undefined;
     }
     case "font-family": {
-      const value = unquoteCss(text) ?? (/^[A-Za-z][\w -]*$/.test(text) ? text : undefined);
+      const value = parseFontFamily(text);
       return value ? { value } : undefined;
     }
     case "font-weight": {
@@ -119,17 +119,16 @@ function decodeTokenValue(type, text) {
   }
 }
 
-function encodeTokenValue(type, value) {
-  if (typeof value === "string" && /^\{[^{}]+\}$/.test(value)) {
-    return `var(--${value.slice(1, -1)})`;
-  }
+function encodeTokenValue(type, value, token) {
+  const alias = tokenAliasPath(value, token);
+  if (alias) return `var(--${alias})`;
   switch (type) {
     case "color":
       return colorText(value);
     case "opacity":
-      return formatNumber(Number(value));
+      return formatTokenNumber(Number(value));
     case "shadow":
-      return formatShadow(value);
+      return formatShadow(value, " ", formatTokenLength);
     case "typography":
       return formatFontShorthand(value);
     case "font-family":
@@ -141,7 +140,7 @@ function encodeTokenValue(type, value) {
     case "boolean":
       return value === true || value === "true" ? "true" : "false";
     default:
-      if (LENGTH_TYPES.has(type)) return formatLength(Number(value));
+      if (LENGTH_TYPES.has(type)) return formatTokenLength(Number(value));
       throw Object.assign(new Error(`Token type ${type} has no tokens.css form`), {
         code: "unsupported_token_type",
       });
@@ -150,14 +149,12 @@ function encodeTokenValue(type, value) {
 
 // One Token as a CSS custom property, as tokens.css writes it: an alias as
 // var(--name), lengths with px, a typography Token as the font shorthand.
-export function tokenCssDeclaration(name, type, value) {
+export function tokenCssDeclaration(name, type, value, token) {
   let tracking = "";
   if (type === "typography" && value && typeof value === "object" && value.letterSpacing !== undefined) {
-    tracking = `\n  --${name}--tracking: ${formatLength(value.letterSpacing)};`;
-    value = { ...value };
-    delete value.letterSpacing;
+    tracking = `\n  --${name}--tracking: ${formatTokenLength(value.letterSpacing)};`;
   }
-  return `  --${name}: ${encodeTokenValue(type, value)};${tracking}`;
+  return `  --${name}: ${encodeTokenValue(type, value, token)};${tracking}`;
 }
 
 function colorText(value) {
@@ -184,7 +181,7 @@ export function decodeTokensCss(source, defaults = new Map(), idFor = (prefix, k
   const tokens = new Map();
   const groups = new Map();
   const fonts = [];
-  const tracking = [];
+  const tracking = new Map();
 
   for (const rule of rules) {
     if (rule.kind === "font-face") {
@@ -215,17 +212,19 @@ export function decodeTokensCss(source, defaults = new Map(), idFor = (prefix, k
       const name = declaration.name.slice(2);
       const trackingMatch = /^(type-[a-z0-9-]+)--tracking$/.exec(name);
       if (trackingMatch) {
-        tracking.push({ name: trackingMatch[1], scope, declaration });
+        const key = `${scope}\0${name}`;
+        if (tracking.has(key)) {
+          issueAt(issues, "duplicate_token", `--${name} is declared twice in ${scope === "base" ? ":root" : scope}`, declaration.offset);
+        } else tracking.set(key, { name: trackingMatch[1], scope, declaration });
         continue;
       }
       const info = tokenTypeOfName(name);
       if (!info || !TOKEN_NAME_PATTERN.test(name)) {
-        issueAt(
-          issues,
-          "invalid_token_name",
-          `--${name}: start the name with a type prefix such as --color-, --spacing-, --size-, --radius-, --type-`,
-          declaration.offset,
-        );
+        const opacity = info?.type === "color" ? colorOpacityHint(info.rest, tokens) : undefined;
+        const hint = opacity ?? (info
+          ? `use only lowercase letters, digits and hyphens after --${info.prefix}, for example --${info.prefix}ink`
+          : "start the name with a type prefix such as --color-, --spacing-, --size-, --radius-, --type-");
+        issueAt(issues, "invalid_token_name", `--${name}: ${hint}`, declaration.offset);
         continue;
       }
       if (!tokens.has(name)) tokens.set(name, { name, type: info.type, rest: info.rest, scopes: new Map(), offset: declaration.offset });
@@ -235,14 +234,17 @@ export function decodeTokensCss(source, defaults = new Map(), idFor = (prefix, k
       }
       const decoded = decodeTokenValue(info.type, declaration.value);
       if (!decoded) {
-        issueAt(issues, "invalid_token_value", `--${name}: ${declaration.value} is not a valid ${info.type} value`, declaration.valueOffset);
+        const message = info.type === "font-size"
+          ? `--${name}: use a positive font size in pixels, for example 16px`
+          : `--${name}: ${declaration.value} is not a valid ${info.type} value`;
+        issueAt(issues, "invalid_token_value", message, declaration.valueOffset);
         continue;
       }
       token.scopes.set(scope, { value: decoded.value, alias: decoded.alias, offset: declaration.valueOffset });
     }
   }
 
-  for (const { name, scope, declaration } of tracking) {
+  for (const { name, scope, declaration } of tracking.values()) {
     const token = tokens.get(name);
     const entry = token?.scopes.get(scope);
     const value = parseLength(declaration.value, { signed: true });
@@ -250,7 +252,9 @@ export function decodeTokensCss(source, defaults = new Map(), idFor = (prefix, k
       issueAt(issues, "invalid_token_name", `--${name}--tracking needs --${name} in the same block`, declaration.offset);
     } else if (value === undefined) {
       issueAt(issues, "invalid_token_value", `--${name}--tracking takes a px value`, declaration.valueOffset);
-    } else if (typeof entry.value === "object") {
+    } else if (entry.alias) {
+      issueAt(issues, "invalid_token_value", `--${name}--tracking cannot override a typography alias. Set tracking on --${entry.alias} or define the font on --${name} here.`, declaration.offset);
+    } else {
       entry.value = { ...entry.value, letterSpacing: value };
     }
   }
@@ -267,22 +271,6 @@ export function decodeTokensCss(source, defaults = new Map(), idFor = (prefix, k
       }
     }
   }
-  for (const token of tokens.values()) {
-    const seen = new Set([token.name]);
-    let current = token;
-    for (;;) {
-      const alias = current.scopes.get("base")?.alias ?? [...current.scopes.values()].find((entry) => entry.alias)?.alias;
-      if (!alias) break;
-      if (seen.has(alias)) {
-        issueAt(issues, "token_alias_cycle", `--${token.name} is part of an alias cycle`, token.offset);
-        break;
-      }
-      seen.add(alias);
-      current = tokens.get(alias);
-      if (!current) break;
-    }
-  }
-
   // Two Tokens that would produce the same class (text-sm as color and
   // font size) make the class ambiguous.
   const byClassRest = new Map();
@@ -303,13 +291,39 @@ export function decodeTokensCss(source, defaults = new Map(), idFor = (prefix, k
   const scopeOrder = ["base", ...[...groups].flatMap(([group, options]) =>
     options.map((option) => group + "/" + option))];
   const rank = new Map(scopeOrder.map((scope, i) => [scope, i]));
+  warnOnInterleavedOverrides(tokens, rank, issues);
   for (const token of tokens.values()) {
     token.scopes = new Map([...token.scopes].sort(([a], [b]) => rank.get(a) - rank.get(b)));
   }
+  for (const { name, entry } of tokenAliasCycles(tokens, groups)) {
+    issueAt(issues, "token_alias_cycle", `--${name} refers to --${entry.alias} in an alias cycle`, entry.offset);
+  }
   missingThemeValues(tokens, groups, issues);
-  missingTranslations(tokens, groups, defaults, issues);
   const library = buildLibrary(tokens, groups, scopeOrder, defaults, issues, idFor);
+  missingTranslations(tokens, groups, library, issues);
   return { library, tokens, groups, fonts, issues };
+}
+
+// Give one concrete example when a later CSS declaration loses to a
+// higher-priority group. Options in the same group never compete.
+function warnOnInterleavedOverrides(tokens, rank, issues) {
+  for (const token of tokens.values()) {
+    let highest;
+    for (const [scope, entry] of token.scopes) {
+      if (scope === "base") continue;
+      if (!highest || rank.get(scope) > rank.get(highest)) {
+        highest = scope;
+        continue;
+      }
+      if (scope.split("/")[0] === highest.split("/")[0]) continue;
+      const other = token.scopes.get(highest);
+      if (entry.alias === other.alias && JSON.stringify(entry.value) === JSON.stringify(other.value)) continue;
+      issueAt(issues, "theme_group_order",
+        `For --${token.name}, ${highest} takes priority over ${scope} when both are selected. SmallPen applies groups in order of first appearance. Keep each group's options together.`,
+        entry.offset, "warning");
+      return;
+    }
+  }
 }
 
 // Other active groups may supply a missing value. Warn without
@@ -334,18 +348,23 @@ function missingThemeValues(tokens, groups, issues) {
   }
 }
 
-function missingTranslations(tokens, groups, defaults, issues) {
+function missingTranslations(tokens, groups, library, issues) {
   const strings = [...tokens.values()].filter((token) => token.type === "string");
+  if (!strings.length) return;
+  const defaults = new Map(library.themes.filter(theme => library.defaultThemeIds.includes(theme.id))
+    .map(theme => [theme.group, theme.name]));
   for (const [group, options] of groups) {
-    const chosen = options.includes(defaults.get(group)) ? defaults.get(group) : options.includes("default") ? "default" : options[0];
     for (const option of options) {
-      if (option === chosen) continue;
+      if (option === defaults.get(group)) continue;
       const scope = `${group}/${option}`;
       if (!strings.some((token) => token.scopes.has(scope))) continue;
+      const selection = new Map(defaults).set(group, option);
+      const cache = new Map();
       for (const token of strings) {
-        // No :root value either: missingThemeValues reports it as an error.
+        // missingThemeValues already covers sparse strings.
         if (token.scopes.has(scope) || !token.scopes.has("base")) continue;
-        const shown = token.scopes.get("base")?.value;
+        const { value: shown, localized } = resolveToken(tokens, token.name, selection, scope, cache);
+        if (localized) continue;
         issueAt(
           issues,
           "missing_translation",
@@ -374,6 +393,7 @@ function buildLibrary(tokens, groups, scopeOrder, defaults, issues, idFor) {
         name: token.name,
         type: token.type,
         value: entry.value,
+        ...(!entry.alias && tokenAliasPath(entry.value) ? { cssLiteral: true } : {}),
       });
     }
     sets.push({ description: "", id, name: scope, tokens: setTokens });
@@ -521,7 +541,7 @@ export function cssTokenLibrary(library) {
       tokens: (set.tokens ?? []).map((token) => ({
         ...token,
         name: renames.get(`${token.type}\0${token.name}`),
-        value: alias(token.value),
+        value: token.cssLiteral ? token.value : alias(token.value),
       })),
     })),
     themes: cssThemes(library.themes ?? []),
@@ -618,15 +638,7 @@ function formatBlock(selector, tokens) {
   const lines = [];
   for (const token of tokens) {
     assertTokenName(token);
-    let value = token.value;
-    let trackingLine;
-    if (token.type === "typography" && value && typeof value === "object" && value.letterSpacing !== undefined) {
-      trackingLine = `  --${token.name}--tracking: ${formatLength(value.letterSpacing)};`;
-      value = { ...value };
-      delete value.letterSpacing;
-    }
-    lines.push(`  --${token.name}: ${encodeTokenValue(token.type, value)};`);
-    if (trackingLine) lines.push(trackingLine);
+    lines.push(tokenCssDeclaration(token.name, token.type, token.value, token));
   }
   return `${selector} {\n${lines.join("\n")}\n}`;
 }
@@ -658,16 +670,41 @@ function assertCssName(name, what) {
 
 // Resolves a Token's value for the given theme selection (Map group ->
 // option), following aliases. Returns undefined for unknown names.
-export function resolveTokenValue(tokens, name, selection, depth = 0) {
-  const token = tokens.get(name);
-  if (!token || depth > 16) return undefined;
-  let entry = token.scopes.get("base");
-  for (const [scope, candidate] of token.scopes) {
-    if (scope === "base") continue;
-    const [group, option] = scope.split("/");
-    if (selection.get(group) === option) entry = candidate;
+export function resolveTokenValue(tokens, name, selection) {
+  return resolveToken(tokens, name, selection).value;
+}
+
+// A base string may be localized by any winning link in its alias chain.
+// Cache each suffix for the current selection when reading all strings.
+function resolveToken(tokens, name, selection, languageScope, cache) {
+  const path = new Map();
+  let result = { value: undefined, localized: false };
+  while (tokens.has(name) && !path.has(name)) {
+    if (cache?.has(name)) {
+      result = cache.get(name);
+      break;
+    }
+    let entry, winner;
+    for (const [scope, candidate] of tokens.get(name).scopes) {
+      const [group, option] = scope.split("/");
+      if (scope === "base" || selection.get(group) === option) {
+        entry = candidate;
+        winner = scope;
+      }
+    }
+    if (!entry) break;
+    path.set(name, winner);
+    if (!entry.alias) {
+      result.value = entry.value;
+      break;
+    }
+    name = entry.alias;
   }
-  if (!entry) return undefined;
-  if (entry.alias) return resolveTokenValue(tokens, entry.alias, selection, depth + 1);
-  return entry.value;
+  if (cache) {
+    for (const [link, scope] of [...path].reverse()) {
+      if (scope === languageScope) result = { ...result, localized: true };
+      cache.set(link, result);
+    }
+  }
+  return result;
 }

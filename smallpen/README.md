@@ -294,6 +294,7 @@ Agents read, search and edit the package files themselves. The CLI does only
 what needs its parser or renderer:
 
 ```sh
+smallpen version --json                           # contract and check options
 smallpen init ./acme --json                       # blank package
 smallpen check PACKAGE                            # after every edit; the gate
 smallpen check PACKAGE --revert [--file PATH]     # put rejected files back
@@ -304,6 +305,28 @@ smallpen changes PACKAGE --since REVISION         # what people changed in the A
 smallpen token list PACKAGE [--theme G/O]         # resolved Token values
 ```
 
+Use `--option value` or `--option=value` for options that take a value.
+Flags such as `--revert` stand alone. For page, element, component, variant
+or canvas names beginning with two dashes, use `--element=--help` or
+the corresponding selector. Prefix filenames beginning with dashes with `./`.
+
+`--draft` selects exactly one page version for checks, previews and exports.
+An unsuffixed name defaults to desktop. Use `Trial.mobile.html` or
+`--platform mobile` to review the mobile version.
+
+Create each package outside other packages. For a long display name, use
+`init short.smallpen --name NAME`. Concurrent creators and later retries
+receive the same refusal, with the current revision and package path when
+the target is readable. If `init` failed with `writeState: committed`, the
+package already exists. Resolve the reported error and run the suggested
+`check` before editing.
+
+Use `--if-content` to pin the files on disk. Give it `revision` from a
+`view` without a draft or `contentRevision` from `check`. For
+`--if-revision`, use the last passing check's `revision` or a partial
+check's `acceptedRevision`. The two can differ after direct edits. Before
+the first acceptance, use only the content guard.
+
 `check` is the gate for direct edits. A passing check (or an App save) is the
 accepted version, kept in the system cache. When files have errors, the
 changed files that keep the package valid are accepted and the files with
@@ -311,7 +334,59 @@ errors are rejected; an error in an unchanged file is pinned on the shared
 file (tokens.css, index.html, a component, an asset) whose change caused it.
 `check --revert` puts the rejected files back to the accepted version and
 removes rejected new files, under the package write lock; `--file PATH` limits
-that to one agent's files when several agents edit one package.
+that to one agent's files when several agents edit one package. Use
+`check PACKAGE --json` and its `gate.revert.argv` for an authorized rollback.
+The generated arguments pin the accepted revision and the checked contents.
+Append `--file PATH` to limit the rollback. Reuse the same `--request-id`
+only for retries of that operation. Generated rollback IDs start with `revert/v2/`
+so older builds that cannot verify file identities refuse the command. Keep this ID intact.
+For guarded rollbacks, bare UUIDs identify older generated commands. Give
+manual requests a distinct prefix such as `job-`. The local history cache keeps
+64 detailed receipts per package. On eviction it retains a digest of each
+spent custom rollback ID. A missing or inconsistent index blocks the affected
+request before acceptance. Caches that share the same private temporary
+directory also share spent custom rollback ID digests for that package,
+including requests that restored no files. Keep using the same cache for
+retries. A different machine or cleared cache may have no record of an old ID.
+A generated rollback requires the matching pending rejection or its receipt.
+Before restoring a file, the CLI retires other authorizations for that edit
+in caches sharing the same private temporary directory. It also checks the
+identity and modification time of rejected files, or the surviving parent
+of a deleted file. Replacing a file with an identical copy can require a new
+check. A pending command from a build without this information also needs
+a fresh check. If files changed (`stale_content`), the baseline changed
+(`stale_revision`) or the request expired (`stale_revert`), run a fresh
+check without `--revert` and review the rejected files. Inspect `writeState`
+and `gate.revertStatus` even on exit 1, since other files can still have errors.
+On `stale_baseline`, read `error.details.issues` for the source errors.
+After restoring an earlier version by hand, a read can return
+`baseline_confirmation_required`. Before editing again, use its `argv`
+to confirm the files still match what you read. A read alone never clears
+rollback protection.
+Theme selections are checked against the proposed version before acceptance
+or restoration. If a later rendering step fails, inspect `error.writeState`
+and the recorded revision before retrying.
+
+Use package-relative paths with forward slashes for `--file`. Directory
+paths, absolute paths and parent segments fail before consuming a request ID.
+When retrying a scoped rollback, `./pages/Home.html` and `pages/Home.html`
+identify the same file. Order and repeated paths do not change the operation.
+If the original response was lost, inspect `replayed` and `originalResult` for
+the earlier outcome. A new receipt includes the earlier paths in
+`originalResult.changedFiles` and counts any omissions in
+`originalResult.omittedChangedFileCount`. Top-level `changedFiles` reports only
+writes made on this call. If two people used the same rollback command for
+different files, run `check` without `--revert` and review the new
+`gate.revert.argv` before choosing a file.
+The CLI verifies all rollback targets and reserves the receipt before changing
+files. If a rollback stops before recording its result, run a fresh check
+without `--revert` and review the remaining edits. A read-only file or directory
+blocks the whole rollback.
+If the local history is unreadable or inconsistent, the CLI reports
+`check_cache_unavailable`. Inspect the package and the history cache.
+To start a separate history, set `SMALLPEN_HISTORY_CACHE_DIR` to a new
+directory and check the current files without `--revert` after review.
+The new cache cannot restore versions held only in the old cache.
 
 A font is one TTF, OTF or WOFF file per weight/style in `assets/fonts/`,
 declared with `@font-face` in `tokens.css`. App and CLI use the
@@ -339,11 +414,71 @@ App and CLI share those rules. CLI reads never change App selection or save a
 combination. Tokens and options are edited in `tokens.css`; a project default
 is the `data-GROUP` attribute on `index.html`'s `<html>`.
 
+`view`, `token list` and `token export` accept the same `--token` selector.
+Use `color-ink` for the Token and its descendants such as `color-ink-bold`.
+You can also paste `--color-ink`, `'{color-ink}'` or `'var(--color-ink)'`.
+An incomplete reference fails before writing any files.
+An empty Token or component sheet cannot replace an existing preview.
+Read `missing_theme_value` for declared Tokens that the selected themes
+cannot resolve. If an active alias lacks a value, the export stops before
+writing any file, including other options of a `--by` export. A sparse
+option can still export its available values with a warning.
+In `token list --definitions`, `token.cssLiteral` marks a string that looks
+like an alias but must be used as text.
+The `uses` count includes references in alias declarations across options.
+Both compact and full lists retain the counts and alternative theme values.
+
+Use `smallpen version --json` once when switching installations. Compare
+`contractRevision` and `checkOptions` even when the version number matches.
+`--version`, `-v` and `-V` support the same JSON query without starting a
+background service. Successful package commands with `--json` also identify
+the CLI contract. It includes the CLI, core and local package source code,
+independent of installation paths. Reuse a cached preview only if the
+contract, source revision and selected options agree. The result of a
+completed issue query has no next operation. When another page exists,
+`nextOperations` advances the offset.
+
 Sizes follow the App's rules in the files too: `w-[n]` or a size Token fixes
 an axis, `w-full` fills a flex parent's room, and `w-fit` hugs content.
 
 `view` looks at anything by name (`--page`, `--component`, `--token`,
-`--canvas`). Three design outputs serve different tasks:
+`--canvas`). `view --as issues` counts individual page versions and component
+variants in `checked` and groups them in `checkedGroups`. For the full coverage
+of any check, read `coverage.targetCount` and `coverage.targets`.
+A partial `--variant` or a component `--element` selects one combination.
+Read `target.variant` on view and export, or `render.target.variant` on check,
+to see which values the CLI filled in. Omit both flags to check every variant.
+Reordering distinct named variant conditions keeps the same request ID valid.
+An element check inspects one version or variant. When the CLI chooses one
+among several, read `render.scopeNote` on `check --render` or `scopeNote`
+on `view --as issues`. Choose `--platform` or `--variant` explicitly to
+inspect another tree. Batch PNG and wireframe views report `selection.themes`.
+For each PNG, `items[].renderHash` is the SHA-256 of the file bytes.
+
+On previews and exports, `issueCount` counts individual inspection findings.
+The compact `issueSummary` shows examples for up to six kinds of finding,
+including substituted fonts, unavailable weights and text overflow. Batch
+previews count only the versions drawn. Use `view --as issues` to locate
+findings by name. That report groups repeated findings. `coverage.complete`
+describes whether checks ran, so read the count even when it is true.
+An HTML review also reports `coverage.incompleteCheckVersions`,
+`coverage.skippedCount` and up to three `coverage.inspectionExamples`.
+
+Keep Token exports, PNG evidence and HTML reviews in separate directories.
+An implicit path such as the JSON companion of `package.png` can collide
+with project data. On `output_artifact_conflict` or `output_not_accessible`,
+check the reported path and choose another destination. When updating
+one image, `stale_evidence` means the existing bundle no longer matches.
+`evidence_unverified` means the CLI could not confirm that it matches.
+Inspect the JSON file before regenerating the bundle with `--evidence`.
+For Token and evidence JSON above 64 MiB, only byte-identical retries
+are allowed. Choose a new output path for changed content.
+Follow the evidence paths from `manifest.json` to inspect each page version.
+If rendering times out, read `render.timeoutNote` for retry options. A retry
+with the same request ID can increase `--target-timeout` without repeating
+the accepted write.
+
+Three design outputs serve different tasks.
 
 | Output | Use | Limits |
 | --- | --- | --- |
@@ -365,16 +500,37 @@ shared solve, `export --format png --evidence --output REVIEW` writes
 The fingerprint includes native geometry, themes, dependency revisions,
 rendering runtime and font/media bytes. PNG scale is independent of layout.
 `check --render` checks every version of a page or variant of a component unless one
-is named. It writes JSON progress lines to stderr (total, current target and
-completed count), keeping the final JSON result on stdout. Each target has a
-30-second limit; use `--target-timeout MILLISECONDS` to change it. A timeout
+is named. Check `renderOk` for completion and `render.visualStatus` and
+`render.issueCount` for findings. A complete render can still find problems.
+With no targets the status is `not-checked` and `renderOk` is false.
+An all-theme report too large to serialize returns `theme_matrix_too_large`.
+Choose specific options with `--theme GROUP/OPTION`.
+With a request ID, a retry can reuse recent complete reports from this build.
+The cache holds at most 256 KiB per package. It compresses larger reports
+up to 8 MiB before compression. If a complete report with a request ID
+cannot be cached, read `renderCacheNote` before retrying. The reply says
+`renderReplayed: true` on a hit. Page through
+the same report with `--limit` and `--offset` and keep the same request ID.
+After a timeout you can raise `--target-timeout` with that ID. Each target has a
+30-second limit. Use `--target-timeout MILLISECONDS` to change it. A timeout
 names the target and lets later targets continue. Ctrl+C returns exit code
 130 with completed findings and the remaining targets in coverage. A partial
 or interrupted run does not certify the untested targets. Read skipped coverage.
 
-No command takes an ID. App saves use one atomic engine with revision checks:
+Commands select designs by name. App saves use one atomic engine with revision checks:
 they encode the design in memory, check the result, then replace only the
 files that changed; files the package does not know are never deleted.
+
+`changes --since REVISION --full` includes the actual page or component
+`target` for previewable changes. Use it or the supplied `nextOperations`
+to select the design. Names may contain parentheses that look like a
+platform or variant.
+
+The local snapshot cache holds up to 200 revisions per package. `changes`
+checks the saved files and asset hashes against the requested revision.
+A missing or mismatched snapshot returns `unknown_revision`. When an image
+has been replaced or removed, its saved metadata still supports comparison.
+The cache does not preserve the original image bytes for these comparisons.
 
 `changes` reports `historyWindow`: the oldest retained revision, newest
 revision, record count and `incompleteBatches`. History and batch replay retain
@@ -412,32 +568,50 @@ inside its cache directory; reading it returns `batch_history_unavailable`.
 If a design saves but history storage fails, the write reports
 `history.status=unavailable` and a warning instead of silently losing tracking.
 
-JSON is compact, with an 8 KiB stdout budget. `--full` expands data; large
+JSON is compact, with an 8 KiB stdout budget. For a page outline or spec,
+`--full --limit 0` counts expanded lines without returning the nodes.
+Text-mode checks can print more than 8 KiB. Use `--json` to bound the reply.
+`--full` expands data. Large
 results use searchable temporary files with hashes. `--stdout` permits large
 stdout. Random names in one OS temporary folder prevent concurrent calls from
 colliding; each call cleans recognized files older than 30 minutes. `--output`
-retains deliverables outside that temporary tree.
+retains deliverables outside that temporary tree. An export to fresh temporary
+files reports `temporary: true`. Use the same explicit destination for retries.
+Before publishing a batch, the CLI checks that existing destinations are
+regular, readable, writable files without links. Identical bytes leave the
+file untouched. Replacing a file preserves its permission bits. After a
+write failure, check `error.writeState` and `error.details.written` for
+files already written.
 
-See [CLI reference](CLI-AI-TOPIC.md) for the command groups, selectors, writes,
-prototype interactions and output rules.
+See the [CLI guide](docs/CLI-SKILLS.md) for selectors, writes and output rules.
 
 ## Evidence
 
 Image commands (`view --as png` and `export --format png`) return randomly
 named temporary artifact paths by default.
 `--output` chooses durable caller-owned files. `--base64` explicitly requests
-inline PNG bytes; `--full` expands data and keeps PNG files. Only explicit
+inline PNG bytes. For `export --format png --evidence --base64` without
+`--output`, read `image.imageBase64`, `issues`, `specification` and
+`wireframe` inline. This creates no output files. Add `--output` to receive
+`imageBase64` and file paths, including `evidencePath` for detailed findings.
+Both modes include `issueCount`. Only explicit
 `--stdout` or `--base64` bypasses the stdout budget. Open the artifact only
-when visual inspection is needed. Files live in one private folder under the Linux/macOS/Windows system temp
+when visual inspection is needed. `--full` expands the specification and the
+wireframe in inline and saved evidence, just as it does in `view`.
+Files live in one private folder under the Linux/macOS/Windows system temp
 folder. Names use `smallpen-TIMESTAMP-UUID-KIND.ext`, with a fresh UUID per call.
 Concurrent calls retain separate results. Every invocation cleans recognized CLI
 files whose modification time is older than 30 minutes, skipping active calls.
 Consume within 30 minutes and verify current hashes. Caller-owned exports remain
 intact.
-Temporary artifacts may also be removed by the OS;
-use `--output` or `--inverse-out` for records that must survive cleanup.
+The OS can also remove temporary artifacts. Use `--output` for records
+that must survive cleanup.
 
-The CLI `evidence` command returns a PNG and evidence from the same deterministic projection; `--output PREFIX` exports them as `PREFIX.png` and `PREFIX.json`. JSON includes the Package ID, revision/package hash, resolved selector, render hash, viewport, node-to-image regions, Semantic Tree, and renderer diagnostics. Evidence is suitable for an external Review workflow; it does not add comments or approval state to `.smallpen`.
+`export --format png --evidence --output PREFIX` saves `PREFIX.png`,
+`PREFIX.json`, `PREFIX.spec.txt` and `PREFIX.wireframe.txt` from the same
+projection. The JSON records the package ID, revision, selection, render hash,
+viewport, node regions, semantic tree and diagnostics. Exporting evidence
+leaves comments and approval state in the package untouched.
 
 Export an offline review directly from the Package's pages and declared prototype
 connections:
@@ -451,19 +625,22 @@ Open `review/index.html` from the filesystem. The review groups pages by module,
 searches names and versions, shows native PNGs, and links each page's specification,
 wireframe and JSON evidence. Every page version in the selected canvas is included;
 `--page NAME` includes all of that page's versions unless `--platform` selects one.
-Without either selector, the Package must have exactly one canvas. `--theme` and
-`--context` choose one combination for this call; export never expands all theme
-combinations or changes the Package revision.
+Without either selector, the package must have exactly one canvas. `--theme`
+chooses one combination for this call. Read `selection.themes` to confirm
+the active options. Export leaves the package revision unchanged.
 
 Hotspots use visible native geometry from the same solve as each page's artifacts.
-Only declared click/navigation to exported page roots and previous-page actions
-run. Overlays, other triggers, multiple actions on one source, targets outside the
-selected scope and unavailable/hidden geometry are reported as unresolved in the
-manifest; their positions or behavior are never guessed. This is a design review,
-with no business input, data saving, recording or production application code.
-`manifest.json` records scope, page/version/link counts, revisions, layout hashes
-and artifact hashes. Output must be a new or empty directory outside source
-Packages; existing files are never cleared. `index.html` is written last, so a
+The review supports navigation, overlays and URL actions. The manifest
+reports unsupported actions, conflicting triggers, out-of-scope targets and
+missing or hidden geometry as unresolved. The review never runs application
+code or saves input.
+`manifest.json` records scope, explicit platform, scale, page/version/link counts,
+revisions, layout hashes and artifact hashes. Use a new or empty directory outside
+source Packages. If the directory already contains a review, `review_output_exists`
+reports the requested scope and available manifest details. Compare
+`requestedThemes` and `existingThemes`. The latter is available only when
+all versions in the old manifest agree. A matching revision does not verify
+the existing files. `index.html` is written last, so a
 failed render leaves no completed review entry point.
 Each page runs in an isolated native worker that is terminated before the next
 page, so long reviews do not retain WASM font/shape caches across pages. JSON

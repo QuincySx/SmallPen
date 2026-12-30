@@ -9,12 +9,16 @@
 // accepted and the files with errors are rejected; `check --revert` puts the
 // rejected files back to their accepted content. The accepted version lives
 // in the system cache beside the history, never in the project.
-import { createHash } from "node:crypto";
-import { lstat, mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access, lstat, mkdir, open, rename, rm, unlink } from "node:fs/promises";
+import { tmpdir, userInfo } from "node:os";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 
-import { isTextPath, packageCacheDirectory, packageRevision, readPackageFiles } from "./html-store.mjs";
+import { SmallPenError } from "@smallpen/core";
+import { isWithinRoot, readRegularFile } from "./fs-utils.mjs";
+import { isTextPath, packageCacheDirectory, packageRevision, readPackageFiles, validAssetFacts } from "./html-store.mjs";
 
 // The files that make a package: its text and its assets. A README or notes
 // beside them are not checked, accepted or reverted.
@@ -24,46 +28,188 @@ export function isPackagePath(path) {
 
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-async function gateDirectory(packagePath) {
+export async function gateDirectory(packagePath) {
   return join(await packageCacheDirectory(packagePath, "accepted"), "gate");
 }
 
-async function writeAtomic(path, bytes) {
+async function writeAtomic(path, bytes, mode, beforePublish) {
   await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
-  await writeFile(temporary, bytes);
-  await rename(temporary, path);
-}
-
-// The accepted version: text files whole, assets by content hash with their
-// bytes kept once per hash so a rejected asset can be restored.
-export async function readAccepted(packagePath) {
+  const temporary = join(dirname(path), `.smallpen-${randomUUID()}.tmp`);
+  const handle = await open(temporary, "wx", mode);
   try {
-    const bytes = await readFile(join(await gateDirectory(packagePath), "accepted.gz"));
-    const record = JSON.parse(gunzipSync(bytes).toString("utf8"));
-    return {
-      revision: record.revision,
-      acceptedAt: record.acceptedAt,
-      text: new Map(record.text),
-      assets: new Map(record.assets),
-    };
+    try {
+      await handle.writeFile(bytes);
+      if (mode !== undefined) await handle.chmod(mode);
+    } finally {
+      await handle.close();
+    }
+    await beforePublish?.();
+    await rename(temporary, path);
   } catch (error) {
-    if (error?.code === "ENOENT") return undefined;
-    return undefined;
+    await rm(temporary, { force: true });
+    throw error;
   }
 }
 
-async function readAcceptedBlob(packagePath, hash) {
+// Different sessions can use different history caches for the same package.
+// Share the last accepted hash and spent rollback ID digests under the
+// user's temporary directory. No design content is shared between caches.
+// The caller holds the package lock for both publishing and checking it.
+async function revisionMarker(directory, create) {
+  const owner = process.getuid?.() ?? sha256(userInfo().username).slice(0, 16);
+  const folder = join(tmpdir(), `smallpen-accepted-${owner}`);
+  if (create) await mkdir(folder, { recursive: true, mode: 0o700 });
+  const info = await lstat(folder);
+  if (!info.isDirectory() || (process.getuid && (info.uid !== owner || (info.mode & 0o077) !== 0)))
+    throw new SmallPenError("invalid_gate_directory", "The shared revision directory must be private to the current user.");
+  // The cache key hashes the canonical path and is independent of its parent.
+  return join(folder, basename(dirname(directory)));
+}
+
+export async function sharedAcceptedRevision(packagePath) {
   try {
-    return await readFile(join(await gateDirectory(packagePath), "blobs", hash));
-  } catch {
-    return undefined;
+    const path = await revisionMarker(await gateDirectory(packagePath), false);
+    const value = await readRegularFile(path, "utf8", { maxBytes: 64 });
+    if (/^[a-f0-9]{64}$/.test(value)) return value;
+    throw new Error("Invalid revision marker");
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw new SmallPenError("check_cache_unavailable", "Cannot verify the shared rollback revision.", { reason: error.message });
   }
+}
+
+export async function sharedRollbackDirectory(packagePath) {
+  try {
+    return (await revisionMarker(await gateDirectory(packagePath), true)) + ".reverts";
+  } catch (error) {
+    throw new SmallPenError("check_cache_unavailable", "Cannot verify rollback IDs across local history caches.", { reason: error.message });
+  }
+}
+
+function cacheUnavailable(path, reason) {
+  return new SmallPenError("check_cache_unavailable",
+    `Cannot verify the rollback cache for ${path}. Inspect the history cache or set SMALLPEN_HISTORY_CACHE_DIR to a clean directory and run check without --revert.`,
+    { path, reason });
+}
+
+// Never open a pipe, directory or symbolic link as a cache record. Check
+// the opened descriptor as well in case another process changed the path.
+export async function readGateRecord(path) {
+  const info = await existingEntry(path);
+  if (!info) return undefined;
+  if (!info.isFile() || !(info.mode & 0o444)) throw cacheUnavailable(basename(path), "Expected a readable regular file");
+  return readRegularFile(path);
+}
+
+// A rename alone could replace a read-only file. Check the existing entry
+// and its parent before a change, and preserve its mode on replacement.
+export async function prepareGateWrite(path) {
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await access(dirname(path), constants.W_OK | constants.X_OK);
+    const info = await existingEntry(path);
+    if (!info) return 0o600;
+    if (!info.isFile() || !(info.mode & 0o222) || !(info.mode & 0o444))
+      throw new Error("Expected a readable, writable regular file");
+    await access(path, constants.R_OK | constants.W_OK);
+    return info.mode & 0o777;
+  } catch (error) {
+    throw new SmallPenError("check_cache_unavailable",
+      `Cannot update ${basename(path)}. Check the history cache file and directory permissions before retrying.`,
+      { path, reason: error.message });
+  }
+}
+
+export async function writeGateRecord(path, bytes) {
+  await writeAtomic(path, bytes, await prepareGateWrite(path));
+}
+
+async function cachedBlobExists(blob, path, size) {
+  let info;
+  try {
+    info = await existingEntry(blob);
+  } catch (error) {
+    throw cacheUnavailable(path, error.message);
+  }
+  if (!info) return false;
+  if (!info.isFile() || info.size !== size) throw cacheUnavailable(path, "Invalid cached asset file or length");
+  return true;
+}
+
+export async function prepareAcceptedWrite(packagePath, files) {
+  const directory = await gateDirectory(packagePath);
+  await prepareGateWrite(join(directory, "accepted.gz"));
+  let marker;
+  try {
+    marker = await revisionMarker(directory, true);
+  } catch (error) {
+    throw cacheUnavailable("shared revision", error.message);
+  }
+  await prepareGateWrite(marker);
+  for (const [path, bytes] of files ?? []) {
+    if (!path.startsWith("assets/")) continue;
+    const target = join(directory, "blobs", sha256(bytes));
+    if (!await cachedBlobExists(target, path, bytes.byteLength)) await prepareGateWrite(target);
+  }
+  return marker;
+}
+
+function acceptedEntries(entries, valid) {
+  if (!Array.isArray(entries)) throw cacheUnavailable("accepted.gz", "Invalid file list");
+  const result = new Map();
+  for (const entry of entries) {
+    if (!Array.isArray(entry) || entry.length !== 2) throw cacheUnavailable("accepted.gz", "Invalid file entry");
+    const [path, value] = entry;
+    if (typeof path !== "string" || result.has(path) || path.includes("\0") ||
+        path.split("/").some(part => !part || part === "." || part === "..") || !valid(path, value))
+      throw cacheUnavailable("accepted.gz", "Invalid or duplicate file entry");
+    result.set(path, value);
+  }
+  return result;
+}
+
+// Validate the text and asset metadata together. Read the asset bytes only
+// when a proposed or requested rollback actually needs them.
+export async function readAccepted(packagePath) {
+  let record;
+  try {
+    const path = join(await gateDirectory(packagePath), "accepted.gz");
+    const bytes = await readGateRecord(path);
+    if (!bytes) return undefined;
+    record = JSON.parse(gunzipSync(bytes).toString("utf8"));
+  } catch (error) {
+    if (error instanceof SmallPenError) throw error;
+    throw cacheUnavailable("accepted.gz", error.code ?? "Invalid baseline data");
+  }
+  if (typeof record?.acceptedAt !== "string" || !Number.isFinite(Date.parse(record.acceptedAt)))
+    throw cacheUnavailable("accepted.gz", "Invalid acceptance time");
+  const text = acceptedEntries(record.text, (path, value) => isTextPath(path) && typeof value === "string");
+  const assets = acceptedEntries(record.assets, (path, facts) => path.startsWith("assets/") && validAssetFacts(facts));
+  if (packageRevision(text, assets) !== record.revision)
+    throw cacheUnavailable("accepted.gz", "The cached files do not match the recorded revision");
+  return { revision: record.revision, acceptedAt: record.acceptedAt, text, assets };
+}
+
+async function readAcceptedBlob(packagePath, path, facts) {
+  let bytes;
+  try {
+    const blob = join(await gateDirectory(packagePath), "blobs", facts.sha256);
+    bytes = await readRegularFile(blob, undefined, { maxBytes: facts.byteLength });
+  } catch (error) {
+    throw cacheUnavailable(path, error.code ?? "Cannot read the cached asset");
+  }
+  if (bytes.byteLength !== facts.byteLength || sha256(bytes) !== facts.sha256)
+    throw cacheUnavailable(path, "The cached asset does not match its recorded length and hash");
+  return bytes;
 }
 
 // Records `files` (path -> bytes, package paths only) as the accepted version.
 export async function writeAccepted(packagePath, files) {
+  // An App save can reach this writer without a prior check. Never replace a
+  // damaged baseline with a new one before the caller can inspect it.
+  await readAccepted(packagePath);
   const directory = await gateDirectory(packagePath);
+  const marker = await prepareAcceptedWrite(packagePath);
   const text = [];
   const assets = [];
   const keep = new Set();
@@ -77,17 +223,14 @@ export async function writeAccepted(packagePath, files) {
     assets.push([path, { sha256: hash, byteLength: bytes.byteLength }]);
     keep.add(hash);
     const blob = join(directory, "blobs", hash);
-    try {
-      await stat(blob);
-    } catch {
-      await writeAtomic(blob, bytes);
-    }
+    if (!await cachedBlobExists(blob, path, bytes.byteLength)) await writeGateRecord(blob, bytes);
   }
   const revision = packageRevision(new Map(text), new Map(assets));
-  await writeAtomic(
+  await writeGateRecord(
     join(directory, "accepted.gz"),
     gzipSync(Buffer.from(JSON.stringify({ revision, acceptedAt: new Date().toISOString(), text, assets }))),
   );
+  await writeGateRecord(marker, revision);
   // Blobs no accepted asset uses any more are dropped.
   try {
     const { readdir } = await import("node:fs/promises");
@@ -122,14 +265,7 @@ async function acceptedBytes(packagePath, accepted, path) {
   if (accepted.text.has(path)) return Buffer.from(accepted.text.get(path));
   const facts = accepted.assets.get(path);
   if (!facts) return undefined;
-  const bytes = await readAcceptedBlob(packagePath, facts.sha256);
-  if (!bytes) {
-    throw Object.assign(new Error(`The accepted bytes of ${path} are no longer in the cache`), {
-      code: "accepted_asset_missing",
-      path,
-    });
-  }
-  return bytes;
+  return readAcceptedBlob(packagePath, path, facts);
 }
 
 // Files other files depend on come first when an error cannot be pinned on
@@ -247,27 +383,123 @@ export async function gateFiles(packagePath, accepted, files, check) {
     rejected: [...rejected].map(([path, issues]) => ({ path, change: kind(path), issues })),
     ...(errors.length
       ? { accepted: [], unresolved: remaining }
-      : { accepted: remaining, candidate, summary: last.summary }),
+      : { accepted: remaining, candidate, snapshot: last.snapshot, summary: last.summary }),
   };
 }
 
-// Puts the rejected files back: their accepted content, or no file when the
-// agent added them. Caller holds the package write lock.
-export async function revertFiles(packagePath, accepted, paths) {
+async function existingEntry(path) {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+}
+
+function notWritable(path, reverted) {
+  return new SmallPenError("package_not_writable",
+    `Cannot roll back ${path}. Check the file type and write permissions on the file and its directory.`, { path, reverted });
+}
+
+// Content hashes cannot distinguish a file from a later copy with the same
+// bytes. For deletions, use the closest existing parent or blocking file.
+// Permission changes alone should allow retrying after access is restored.
+export async function editIdentity(root, path) {
+  let target = join(root, path);
+  if (!isWithinRoot(root, target)) throw notWritable(path, []);
+  for (;;) {
+    try {
+      const info = await lstat(target, { bigint: true });
+      return [path, target, String(info.dev), String(info.ino), String(info.birthtimeNs), String(info.mtimeNs)];
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR"].includes(error.code) || target === root || target === dirname(target)) throw error;
+      target = dirname(target);
+    }
+  }
+}
+
+function changedTarget(path, reverted) {
+  return new SmallPenError("stale_content",
+    "A rollback target changed during check. Inspect the files before retrying.", { path, reverted });
+}
+
+async function verifyIdentity(root, path, expected, reverted) {
+  const current = await editIdentity(root, path);
+  if (expected && !expected.every((part, i) => part === current[i])) throw changedTarget(path, reverted);
+  return current;
+}
+
+// A rename only needs a writable directory. Honor the file's own permissions
+// as well, and check the nearest existing parent when a directory was deleted.
+async function rollbackTarget(root, path, inspected, reverted) {
+  const target = join(root, path);
+  if (!isWithinRoot(root, target)) throw notWritable(path, reverted);
+  let directory = root;
+  for (const segment of relative(root, dirname(target)).split(sep).filter(Boolean)) {
+    const next = join(directory, segment);
+    const entry = await existingEntry(next);
+    if (!entry) break;
+    if (!entry.isDirectory()) throw notWritable(path, reverted);
+    directory = next;
+  }
+  await access(directory, constants.W_OK | constants.X_OK);
+  const info = await existingEntry(target);
+  if (info) {
+    if (!info.isFile() || !(info.mode & 0o222)) throw notWritable(path, reverted);
+    await access(target, constants.W_OK);
+  }
+  if (inspected) {
+    const expected = inspected.get(path);
+    const matches = info ? expected !== undefined && (await readRegularFile(target)).equals(expected) : expected === undefined;
+    if (!matches) throw changedTarget(path, reverted);
+  }
+  return info;
+}
+
+function rollbackFailure(error, path, reverted) {
+  if (error instanceof SmallPenError) return error;
+  if (["EACCES", "EPERM", "EROFS", "ENOTDIR", "EISDIR", "ENOTREGULAR"].includes(error.code))
+    return notWritable(path, reverted);
+  return new SmallPenError("revert_failed",
+    `Could not roll back ${path}. Inspect the files before retrying.`, { path, reverted, reason: error.message });
+}
+
+// Caller holds the package write lock. Check every target before reserving
+// the request, then recheck each file in case an outside editor changed it.
+export async function revertFiles(packagePath, accepted, paths, inspected, beforeWrite, identities) {
   const reverted = [];
+  const pending = [];
   for (const path of paths) {
-    const target = join(packagePath, path);
-    const bytes = await acceptedBytes(packagePath, accepted, path);
-    if (bytes === undefined) {
-      try {
-        if ((await lstat(target)).isFile()) await unlink(target);
-      } catch (error) {
-        if (error?.code !== "ENOENT") throw error;
+    try {
+      const info = await rollbackTarget(packagePath, path, inspected, reverted);
+      const identity = await verifyIdentity(packagePath, path, identities?.get(path), reverted);
+      pending.push({ path, identity: info && identity, bytes: await acceptedBytes(packagePath, accepted, path) });
+    } catch (error) {
+      throw rollbackFailure(error, path, reverted);
+    }
+  }
+  if (pending.length) await beforeWrite?.();
+  for (const { path, bytes, identity } of pending) {
+    try {
+      const target = join(packagePath, path);
+      const info = await rollbackTarget(packagePath, path, inspected, reverted);
+      const verify = async () => {
+        if (identity) await verifyIdentity(packagePath, path, identity, reverted);
+        // Restoring siblings and creating a temporary file can both change
+        // a directory's timestamp. Only the target itself must stay absent.
+        else if (await existingEntry(target)) throw changedTarget(path, reverted);
+      };
+      if (bytes === undefined) {
+        if (info) {
+          await verify();
+          await unlink(target);
+        }
+        reverted.push({ path, action: "removed" });
+      } else {
+        await writeAtomic(target, bytes, info ? info.mode & 0o777 : undefined, verify);
+        reverted.push({ path, action: "restored" });
       }
-      reverted.push({ path, action: "removed" });
-    } else {
-      await writeAtomic(target, bytes);
-      reverted.push({ path, action: "restored" });
+    } catch (error) {
+      throw rollbackFailure(error, path, reverted);
     }
   }
   return reverted;

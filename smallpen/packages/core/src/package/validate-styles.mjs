@@ -132,11 +132,11 @@ export function validateTextStyle(value, path) {
       );
     }
     if (
-      ["fontSize", "fontWeight", "letterSpacing", "lineHeight"].includes(field)
+      ["fontSize", "fontWeight", "letterSpacing", "letterSpacingEm", "lineHeight", "lineHeightPx"].includes(field)
     ) {
       finiteNumber(fieldValue, `${path}.${field}`);
       if (
-        ["fontSize", "fontWeight", "lineHeight"].includes(field) &&
+        ["fontSize", "fontWeight", "lineHeight", "lineHeightPx"].includes(field) &&
         fieldValue <= 0
       ) {
         fail("invalid_text_style", `${path}.${field} must be positive; ${received(fieldValue)}`);
@@ -460,7 +460,7 @@ export function validateStrokes(value, path) {
 }
 
 // The fields of a type Token a text may set itself (typography-overrides).
-export const TYPOGRAPHY_OVERRIDE_FIELDS = new Set(["fontFamily", "fontSize", "fontWeight", "letterSpacing", "lineHeight"]);
+export const TYPOGRAPHY_OVERRIDE_FIELDS = new Set(["fontFamily", "fontSize", "fontWeight", "fontStyle", "letterSpacing", "lineHeight"]);
 
 export function validateNodeChange(field, value, nodeId) {
   const path = `${nodeId}.${field}`;

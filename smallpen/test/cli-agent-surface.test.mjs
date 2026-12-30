@@ -246,10 +246,14 @@ test("version is discoverable without a package and unknown commands give execut
   });
   const json = await runCli(["version", "--json"]);
   assert.equal(json.code, 0, json.stdout);
-  assert.deepEqual(JSON.parse(json.stdout), {
-    name: metadata.name,
-    version: metadata.version,
-  });
+  const build = JSON.parse(json.stdout);
+  assert.equal(build.name, metadata.name);
+  assert.equal(build.version, metadata.version);
+  assert.match(build.contractRevision, /^[a-f0-9]{64}$/);
+  assert.equal(build.contractRevision, JSON.parse((await runCli(["schema", "commands", "--json"])).stdout).contractRevision);
+  assert.ok(build.checkOptions.includes("--request-id"));
+  assert.ok(build.checkOptions.includes("--if-content"));
+  assert.deepEqual(JSON.parse((await runCli(["--version", "--json"])).stdout), build);
   const invalid = await runCli(["nonexistent-command"]);
   assert.equal(invalid.code, 1);
   const recovery = JSON.parse(invalid.stdout).error.details.nextOperations[0];
@@ -805,10 +809,16 @@ test("cold inline image delivery retains only the reusable empty package lock di
   const repeated = await runCli(args, { cwd: parent });
   assert.equal(repeated.code, 0, repeated.stdout);
   assert.equal(repeated.stderr, "");
-  assert.deepEqual(
-    withoutOutput(JSON.parse(repeated.stdout)),
-    withoutOutput(image),
-  );
+  const again = JSON.parse(repeated.stdout);
+  assert.notEqual(again.output, image.output);
+  for (const reply of [image, again]) {
+    assert.equal(reply.temporary, true);
+    assert.equal(reply.changedFileCount, 1);
+    assert.deepEqual(reply.changedFiles, [reply.output]);
+  }
+  // Each delivery has a new temporary path, also listed in its write receipt.
+  const content = ({ changedFiles, ...reply }) => withoutOutput(reply);
+  assert.deepEqual(content(again), content(image));
   assert.deepEqual(await imageDeliveryTree(parent), after);
 });
 

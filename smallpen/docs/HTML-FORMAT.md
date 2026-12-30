@@ -89,6 +89,7 @@ product.smallpen/
 
 - `:root` 块是基础值。每个 `:root[data-<组>="<选项>"]` 块是一个主题选项，只写它要改的 Token；空块也算声明了这个选项。
 - 主题组和选项从这些选择器里读出来，不另外登记。组名和选项名用小写字母、数字和横线。
+- 各组按首次出现的先后顺序生效。如果两个选项同时定义了一个 Token，后出现的组优先。调换命令里的 `--theme` 顺序不会改变结果。请把同一组的选项写在一起，交错声明导致优先级与行序不同时，`check` 会用 `theme_group_order` 给出示例。
 - App 里新建或导入的 Token 常用 `color.brand` 这种名字。写回时改成 tokens.css 的名字：转小写，其他字符换成横线，缺类型前缀就补上（`core.color.Brand` → `--color-core-color-brand`），别名跟着改；主题组和选项同样转小写加横线。id 不变，绑定不受影响。
 - Token 名就是变量名去掉 `--`。前缀决定类型和能用在哪些 class 上：
 
@@ -110,9 +111,11 @@ product.smallpen/
 | `--flag-` | boolean | `true` 或 `false` | `data-visible` |
 
 - class 名是「class 前缀 + 去掉类型前缀的 Token 名」：`--color-surface` 对应 `bg-surface`，`--spacing-card` 对应 `p-card`，和 Tailwind v4 的主题变量一样。Token 按用途起名，不按尺码。两个 Token 生成同一个 class（如 `--color-sm` 和 `--text-sm` 都生成 `text-sm`）时报错。
-- 别名用 `var(--另一个 Token)`，类型必须相同。不允许 `calc()` 等其他函数。
+- 别名用 `var(--另一个 Token)`，类型必须相同。按可同时生效的主题选项检查循环。用引号写的 `"{name}"` 和 `"/* text */"` 都保留原文。不允许 `calc()` 等其他函数。
+- 排版 Token 的字体简写可带 `italic`。在同一主题块中用 `--type-名称--tracking` 指定字距。每个排版 Token 只能写一次字距。别名沿用目标的字距，需要单独设置时请在当前块写完整字体简写。
 - 长度只用 `px`，`0` 可以不写单位。
 - 颜色的透明度写在 8 位十六进制里（`#2563ebb3`）。App 设的透明度是整数百分比，每个百分比对应唯一的字节，所以读回时还原成那个百分比（`b3` 读作 0.7）。
+- 不支持 `bg-tag/50`。为各主题写出带透明度的颜色，例如 `--color-alpha-50-tag: #2563eb80;`，并用 `bg-alpha-50-tag`。渐变色标须用十六进制。可以用 `bg-[linear-gradient(to_right,#00000000,#00000080),var(--color-tag)]` 在主题底色上叠一层渐变。
 - 行高没有单独的 Token 类型（Penpot 没有），写在 typography Token 里，或用 `leading-*`（见第 6 节）。
 - `@font-face` 的 `src` 只能指向 `assets/fonts/` 里的一个 TTF、OTF 或 WOFF 文件，每个字重和字形写一条。只用内置的 Source Sans Pro 时不用写。
 
@@ -344,7 +347,7 @@ AI 直接改文件，可能一次改很多个，`check` 同时是闸门：
 - 每次 check 通过（或 App 保存成功、`init` 建包），这时的文件就是**已接受版本**，存在包外的缓存里（文本全文，图片和字体按内容哈希存字节）。
 - check 有错误时，逐个看改过的文件：不出错的改动照样接受，已接受版本随之更新；出错的文件标为 `rejected`，文件本身先不动。
 - 错误出在没改过的文件里时（比如删了一个页面还在用的 Token），按 `tokens.css`、`index.html`、`components/`、`assets/`、页面的顺序找出是哪个改动引起的，只拒绝它。报错文件自己的改动只有在退回后它的错误确实变少时才算有问题。
-- `check --revert` 把被拒绝的文件恢复成已接受版本，被拒绝的新文件删掉，然后重新检查。几个 AI 同时改一个包时，用 `--revert --file PATH` 只退回自己改的文件。
+- `check --revert` 把被拒绝的文件恢复成已接受版本，被拒绝的新文件删掉，然后重新检查。几个 AI 同时改一个包时，先读取 `check --json` 返回的 `gate.revert.argv`，追加 `--file PATH` 只退回自己改的文件。命令中的 `--if-revision` 和 `--if-content` 分别检查已接受的版本和包含错误的磁盘内容。重试同一回滚时保留 `--request-id`。检查 `writeState` 和 `gate.revertStatus`，其他文件仍有错误时命令会退出 1。
 - 回退在包的写锁里进行，不会和 App 保存交错。还没有已接受版本时（包从没通过过 check），check 会说明无处可退。
 
 每个问题一行：
@@ -385,12 +388,16 @@ pages/Tasks/Board.html:14:9 error unknown_token bg-brnd：没有 --color-brnd，
 | 规则 | `missing_asset` `font_not_declared` `unsupported_font_conversion` | 资源和字体的问题 |
 | 警告 | `repeated_raw_value` | 同一个写死的值（间距、圆角、颜色、描边宽度、字号、阴影、不透明度；方括号和 Tailwind 刻度算同一个值）出现 3 处以上，每个值一条，附同值的 Token 供参考；值相等不等于意思相同，只在意思一样时改用 |
 | 警告 | `typography_overridden` | 文字上的单写类替换了 `type-*` Token 的某一项 |
+| 警告 | `token_class_overridden` | Token 绑定被其他类完全覆盖。例如 `bg-tag bg-ink` 只保留 `bg-ink`。保留希望生效的那一个。只覆盖部分方向或变体正常接替基础样式时不会警告 |
+| 警告 | `ignored_text_markup` | `data-text` 决定整段显示内容，忽略内部 `<span>` 和 `<br>`。需要分段样式时去掉 `data-text`，改用显式文字 |
+| 警告 | `static_span_token` | `<span>` 单独指定的 Token 会固定为默认值。把绑定移到 `<p>` 或单独分段才能随主题切换 |
+| 警告 | `token_class_shadowed` | 内置关键字优先。例如 `border-hidden` 会隐藏描边。给 `--color-hidden` 换名，或用 `border-[6px_var(--color-hidden)_inside]` 显式引用 |
 | 规则 | `not_in_app` | App 做不到的 CSS：省略号（`truncate`、`line-clamp-*`）、定宽文字加 `whitespace-nowrap` |
 | 规则 | `conflicting_classes` | 互相矛盾的写法：`left`、`right` 和 `w-*` 同时写（CSS 会丢掉 `right`），或 `right`/`bottom` 和 `pin-*` 同时写 |
 | 警告 | `part_named_by_text` | 变体规则或副本覆盖按文字找到的部件（没写 `data-name` 的 `<p>`），文字一改就找不到 |
 | 警告 | `rule_has_no_effect` | 变体规则改的部件在它适用的每个变体里都隐藏，改动不显示；每个组件合成一条 |
-| 警告 | `missing_theme_value` | 没有 `:root` 值的 Token 在同组某个选项里漏了，这个选项下会显示别的选项的值 |
-| 警告 | `missing_translation` | 某个主题选项给了部分字符串、漏了这一条（默认选项除外），这个选项下显示 `:root` 的文字 |
+| 警告 | `missing_theme_value` | 当前选项缺少 Token 值。其他已选主题和 `:root` 都没提供时使用字段默认值，例如颜色为黑色。补上缺失的值后重新检查 |
+| 警告 | `missing_translation` | 非默认选项只提供了部分翻译。直接声明或通过别名取得该选项的译文都算已翻译 |
 | 警告 | `large_asset` | `assets/` 里的文件超过 10 MB，每次打开包都要读 |
 | 渲染 | `clipped_by_parent` | `check --render`：外描边、居中描边或阴影超出了会裁剪内容的父画板 |
 | 渲染 | `low_ui_contrast` | `check --render`：48px 以内只靠描边显示的控件（空心复选框、单选圈），描边和背景对比不到 3:1 |

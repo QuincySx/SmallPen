@@ -14,6 +14,7 @@ import {
 import { inspectProjection, layoutSizingRules } from "@smallpen/local-package";
 import { axisLabel, componentSummary } from "./design-text.mjs";
 import { instanceReference, packageOwners, screenById } from "./lib/design-helpers.mjs";
+import { textPrefix } from "./lib/text.mjs";
 
 export {
   axisLabel,
@@ -43,7 +44,8 @@ export async function resolveDesignLayout(workspace, design, options = {}) {
   const relevant = new Set([...Object.keys(design.projection.nodes), ...(design.ancestors ?? []).map(node => node.id)]);
   const imported = [...new Set(packageOwners(workspace).flatMap(owner => owner.manifest.entries.assets.flatMap(entry =>
       (owner.entries[entry].fonts ?? []).map(font => font.family))))].sort();
-  const snapshot = { ...result.snapshot, diagnostics: result.snapshot.diagnostics.filter(issue =>
+  const diagnostics = [...result.snapshot.diagnostics, ...(design.tokenDiagnostics ?? [])];
+  const snapshot = { ...result.snapshot, diagnostics: diagnostics.filter(issue =>
     !issue.nodeId || relevant.has(issue.nodeId)).map(issue => {
       if (issue.code !== "font_render_fallback") return issue;
       const requestedFont = issue.details.requestedFont;
@@ -233,19 +235,35 @@ export function selectedDesign(workspace, selector, target = {}) {
   for (const node of Object.values(projection.nodes))
     for (const reference of Object.values(node.tokenBindings ?? {}))
       references.set(JSON.stringify(reference), reference);
-  const tokenSources = [...references.values()].map((reference) => {
+  const themeSelection = themeSettings(workspace).selection;
+  const tokenSources = [];
+  const tokenDiagnostics = [];
+  for (const reference of references.values()) {
     const resolved = resolveEffectiveToken(product, reference, {
       ...options,
       context: selection.context,
     });
-    return {
+    if (!resolved) {
+      const owner = packageOwners(workspace).find(snapshot => snapshot.manifest.packageId === reference.packageId);
+      const token = owner?.domain.tokens.get(reference.assetId);
+      if (token?.filePath !== "tokens.css")
+        throw new SmallPenError("missing_token", `Token not found: ${reference.assetId}`, { reference });
+      // The projection already uses the bound field's default. No Token
+      // supplied that value, so keep it out of the resolved source list.
+      tokenDiagnostics.push({
+        code: "missing_theme_value",
+        message: `--${token.path} has no value under ${themeSelection.themes.join(", ")}, so this binding uses the field default. Define the missing value in tokens.css.`,
+      });
+      continue;
+    }
+    tokenSources.push({
       reference,
       path: resolved.token.path,
       value: resolved.value,
       sourcePackageId: resolved.sourcePackageId,
       sourceTokenId: resolved.sourceTokenId,
-    };
-  });
+    });
+  }
   const origin = renderProjection.nodes[renderProjection.rootId];
   const crop = target.nodeId
     ? {
@@ -262,7 +280,8 @@ export function selectedDesign(workspace, selector, target = {}) {
     ancestors,
     tree: { ...wholeTree, root },
     tokenSources,
-    selection: { ...selection, ...themeSettings(workspace).selection },
+    tokenDiagnostics,
+    selection: { ...selection, ...themeSelection },
     ...(component ? { component } : {}),
   };
 }
@@ -423,25 +442,24 @@ export async function validateDesign(workspace, design) {
     items: design.render.textMetrics.filter(item => visibleIds.has(item.nodeId)),
     diagnostics: design.layoutSnapshot.diagnostics,
   };
+  const glyphIssues = new Map(issues.filter(issue => issue.code === "text_missing_glyph")
+    .map(issue => [issue.nodeId, issue]));
+  const skippedGlyphs = new Set();
   for (const item of metrics.items) {
     const node = nodes[item.nodeId];
     if (item.missingGlyphs.length) {
-      skipped.push({
-        check: "text-fit",
-        nodeId: node.id,
-        reason: "missing-glyphs",
-        codepoints: item.missingGlyphs.map(
-          (char) => `U+${char.codePointAt(0).toString(16)}`,
-        ),
-      });
-      // Text in another language often needs another font; without one the
-      // PNG and text checks cannot see it.
-      issues.push({
-        code: "text_missing_glyphs",
-        severity: "warning",
-        nodeId: node.id,
-        message: `The font has no glyphs for ${[...new Set(item.missingGlyphs)].slice(0, 6).join(" ")}; put a font that covers this language in assets/fonts/, declare it with @font-face in tokens.css and use it in the text style`,
-      });
+      // The renderer and text metrics describe the same missing characters.
+      // Keep the renderer's code and add the remedy to its issue.
+      const chars = [...new Set(item.missingGlyphs)];
+      const codepoints = chars.map(char => `U+${char.codePointAt(0).toString(16).toUpperCase()}`);
+      const issue = glyphIssues.get(node.id) ?? {
+        code: "text_missing_glyph", severity: "warning", nodeId: node.id,
+        message: `No shared font covers ${codepoints.join(", ")}`,
+      };
+      if (!glyphIssues.has(node.id)) issues.push(issue);
+      issue.message += ` (${chars.slice(0, 6).join(" ")}). Put a font that covers this text in assets/fonts/, declare it with @font-face in tokens.css and use it in the text style.`;
+      skippedGlyphs.add(node.id);
+      skipped.push({ check: "text-fit", code: issue.code, nodeId: node.id, reason: "missing-glyphs", codepoints });
     } else if (
       // Sub-pixel line-height rounding is not an overflow; a clipped word
       // or an extra line is.
@@ -492,9 +510,12 @@ export async function validateDesign(workspace, design) {
       message: `${faces[0].family} has no ${wanted} weight, so the App draws ${faces[0].weight}; use a weight the font has, or add the ${wanted} file in assets/fonts/ with @font-face`,
     });
   }
-  // A substituted font is still measured: text fit runs with the font drawn.
-  for (const diagnostic of metrics.diagnostics)
-    if (diagnostic.code !== "font_render_fallback") skipped.push({ check: "text-fit", ...diagnostic });
+  // Text fit still runs with substituted fonts and field defaults.
+  for (const diagnostic of metrics.diagnostics) {
+    if (diagnostic.code === "text_missing_glyph" && skippedGlyphs.has(diagnostic.nodeId)) continue;
+    if (!["font_render_fallback", "missing_theme_value"].includes(diagnostic.code))
+      skipped.push({ check: "text-fit", ...diagnostic });
+  }
   const measuredText = new Map(metrics.items.filter((item) => !item.missingGlyphs.length).map((item) => [item.nodeId, item]));
   // Where each node sits, by name, so an issue reads without its ID.
   const places = new Map();
@@ -738,20 +759,16 @@ export async function validateDesign(workspace, design) {
     else if (issue.nodeId && nodes[issue.nodeId]) issue.where = elementPath(nodes, design.projection.rootId, issue.nodeId).replaceAll(" / ", " › ");
     if (issue.otherNodeId && places.has(issue.otherNodeId)) issue.otherWhere = where(issue.otherNodeId);
     const text = nodes[issue.nodeId]?.type === "TEXT" ? nodes[issue.nodeId].text : undefined;
-    if (text) issue.text = text.length > 40 ? `${text.slice(0, 39)}…` : text;
+    if (text) issue.text = text.length > 40 ? `${textPrefix(text, 39)}…` : text;
   }
-  skipped.push({
-    check: "visual-intent",
-    reason:
-      "Automated geometry, text-fit and solid contrast cannot prove a design is visually correct; check the requested combinations and optionally PNG",
-  });
   // One problem inside a component shows in every copy of it; it is fixed
   // once, in the component, so it is reported once with its copies counted.
   const grouped = [];
   const byDefinition = new Map();
   for (const issue of issues) {
     const segments = String(issue.nodeId ?? "").split("__");
-    if (segments.length < 2 || issue.otherNodeId) {
+    // Each copy can override its label with different unsupported text.
+    if (segments.length < 2 || issue.otherNodeId || issue.code === "text_missing_glyph") {
       grouped.push(issue);
       continue;
     }
@@ -778,7 +795,8 @@ export async function validateDesign(workspace, design) {
     issues,
     ...(hints.length ? { hints } : {}),
     coverage: {
-      complete: false,
+      complete: skipped.length === 0,
+      note: "Review the PNG to judge the appearance of the selected design.",
       nodeCount: Object.keys(nodes).length,
       visibleNodeCount: visibleIds.size,
       checks: [

@@ -92,10 +92,83 @@ test("all-theme coverage follows the selected options of two independent groups"
     "check", path, "--render", "--all-themes", "--page", "Review", "--json", "--full", "--stdout",
   ]);
   assert.equal(render.coverage.failedTargetCount, 0);
-  assert.ok(render.coverage.skipped.every(({ check }) => check === "visual-intent"));
+  assert.equal(render.coverage.complete, true);
+  assert.deepEqual(render.coverage.skipped, []);
+  assert.equal(render.coverage.skippedCount, 0);
   assert.equal(render.coverage.completedTargetCount, 4);
   assert.deepEqual(render.coverage.targets.map(({ themes }) => themes.join(" + ")), render.combinations);
   assert.deepEqual(render.issues.map(({ themes }) => themes), ["color/light + ink/pale", "color/dark + ink/strong"]);
+});
+
+test("detailed rendering replays a complete page and still reports contrast issues", async (t) => {
+  const { path } = await fixture(t);
+  const args = ["check", path, "--render", "--page", "Review", "--theme", "color/dark", "--full", "--json", "--request-id", "detailed"];
+  const first = await request(t, args);
+  assert.equal(first.renderOk, true);
+  assert.equal(first.render.coverage.complete, true);
+  assert.equal(first.render.coverage.skippedCount, 0);
+  assert.equal(first.render.visualStatus, "issues");
+  assert.ok(first.render.issueCount > 0);
+  const again = await request(t, args);
+  assert.equal(again.renderReplayed, true);
+  assert.deepEqual(again.render, first.render);
+});
+
+test("real skipped checks remain incomplete in both detailed and compact reports", async (t) => {
+  const { path } = await fixture(t);
+  await writeFile(join(path, "pages/Review.html"), pageHtml("<body><p>Sample</p></body>"));
+  for (const opts of [[], ["--full"]]) {
+    const reply = await request(t, ["check", path, "--render", "--page", "Review", "--json", ...opts]);
+    assert.equal(reply.renderOk, false);
+    assert.equal(reply.render.coverage.complete, false);
+    assert.equal(reply.render.coverage.skippedCount, 1);
+    assert.equal(reply.render.coverage.skipped[0].check, "text-contrast");
+  }
+});
+
+test("an abbreviated render keeps the visual outcome even when issue rows move to a file", async (t) => {
+  const { path } = await fixture(t);
+  const labels = Array.from({ length: 64 }, (_, i) =>
+    `<p data-name="Label ${i}" class="text-ink top-[${i * 24}px]">Low contrast ${i}</p>`).join("");
+  await writeFile(join(path, "pages/Review.html"), pageHtml(`<body class="w-[220px] h-[1600px] bg-surface">${labels}</body>`));
+  const args = ["check", path, "--render", "--page", "Review", "--theme", "color/dark", "--json", "--limit", "100"];
+  const brief = await request(t, args);
+  assert.ok(brief.resultFile?.path);
+  assert.equal(brief.render.visualStatus, "issues");
+  assert.ok(brief.render.issueCount >= 64);
+  assert.equal(brief.renderOk, true);
+  const count = await request(t, [...args.slice(0, -1), "0"]);
+  assert.deepEqual(count.render.issues, []);
+  assert.equal(count.render.visualStatus, "issues");
+  assert.equal(count.render.issueCount, brief.render.issueCount);
+});
+
+test("counting and paging a checked revision reuse the unpaged render without repeating a write", async (t) => {
+  const { path } = await fixture(t);
+  const base = await request(t, ["check", path, "--json"]);
+  await writeFile(join(path, "pages/Review.html"), pageHtml(
+    '<body class="flex flex-col w-[240px] h-[140px] bg-surface"><p class="text-ink">First</p><p class="text-ink">Second</p></body>'));
+  for (const mode of ["selected", "all"]) {
+    const themes = mode === "all" ? ["--all-themes"] : ["--theme", "color/dark"];
+    const guard = mode === "selected" ? ["--if-revision", base.revision] : [];
+    const args = ["check", path, "--render", "--page", "Review", ...themes, ...guard, "--request-id", mode, "--json"];
+    const count = await request(t, [...args, "--limit", "0"]);
+    assert.equal(count.render.issueCount, 2);
+    assert.deepEqual(count.render.issues, []);
+    if (mode === "selected") assert.equal(count.writeState, "committed");
+    const seen = [];
+    for (const offset of [0, 1]) {
+      const page = await request(t, [...args, "--limit", "1", "--offset", String(offset)]);
+      assert.equal(page.writeState, "unchanged");
+      assert.equal(page.replayed, true);
+      assert.equal(page.renderReplayed, true);
+      assert.equal(page.render.page.offset, offset);
+      assert.equal(page.render.issues.length, 1);
+      seen.push(page.render.issues[0]);
+    }
+    assert.deepEqual(seen.map(issue => issue.where).sort(), ["First", "Second"]);
+    assert.deepEqual((await request(t, args)).render.issues, seen);
+  }
 });
 
 test("a pooled worker follows the product's selection of Foundation themes", async (t) => {
@@ -211,6 +284,7 @@ test("brief help shows actionable syntax and the difference between reads and ac
   const check = await help("check");
   assert.match(check, /render\.issues/);
   assert.match(check, /accept/i);
+  for (const code of ["stale_content", "stale_revision", "stale_revert"]) assert.ok(check.includes(code), code);
   const save = await help("export");
   assert.match(save, /--format png --evidence --output/);
   assert.match(save, /evidencePath/);

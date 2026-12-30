@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
 use skia_safe::{self as skia, Canvas, Matrix, Paint, RRect};
 
@@ -76,10 +77,7 @@ impl ShapeRenderer for VectorRenderer<'_> {
             return Ok(());
         }
 
-        if let Some(spread) = self
-            .silhouette
-            .filter(|&spread| spread > 0.0 && has_only_image_fills(fills))
-        {
+        if let Some(spread) = self.silhouette.filter(|_| has_only_image_fills(fills)) {
             return draw_image_silhouette(self.shared, self.canvas, shape, fills, spread);
         }
 
@@ -95,6 +93,7 @@ impl ShapeRenderer for VectorRenderer<'_> {
                             self.canvas,
                             shape,
                             image_fill,
+                            image_fill.opacity(),
                             blur_filter.as_ref(),
                         )?;
                     }
@@ -145,10 +144,16 @@ impl ShapeRenderer for VectorRenderer<'_> {
         clip_out_drop_shadow_underneath(self.canvas, shape, &Matrix::default());
         for shadow in shape.drop_shadows_visible() {
             if let Some(filter) = shadow.get_drop_shadow_blur_filter() {
+                // The filter offsets the mask after drawing. The final shadow
+                // bounds can miss the opposite edge of its unshifted input.
+                let mut input_bounds = layer_bounds;
+                if shadow.spread > 0.0 {
+                    input_bounds.join(shape.selrect.with_outset((shadow.spread, shadow.spread)));
+                }
                 let mut paint = Paint::default();
                 paint.set_image_filter(filter);
                 let layer_rec = skia::canvas::SaveLayerRec::default()
-                    .bounds(&layer_bounds)
+                    .bounds(&input_bounds)
                     .paint(&paint);
                 self.canvas.save_layer(&layer_rec);
                 if shape.has_only_image_fills() {
@@ -841,34 +846,8 @@ fn render_group(
     // its children: child shapes are stored in absolute coordinates and each
     // applies its own `centered_transform`. (Concatenating the group transform
     // here would double-apply it to children — visible on rotated/nested groups.)
-    canvas.save();
-
-    // Group drop shadow: subtree silhouette, below the opacity/clip layer.
-    render_container_drop_shadows(shared, canvas, element, tree, scale, false, opts)?;
-
-    // Layer for opacity / blend mode (and group-level layer blur)
-    let needs_layer = element.needs_layer();
-    if needs_layer {
-        let mut paint = Paint::default();
-        paint.set_blend_mode(element.blend_mode().into());
-        paint.set_alpha_f(element.opacity());
-
-        if let Some(blur) = element
-            .blur
-            .filter(|b| !b.hidden && b.blur_type == BlurType::LayerBlur && b.value > 0.0)
-        {
-            let sigma = radius_to_sigma(blur.value * scale);
-            if let Some(filter) = skia::image_filters::blur((sigma, sigma), None, None, None) {
-                paint.set_image_filter(filter);
-            }
-        }
-
-        let layer_bounds = element.extrect(tree, scale);
-        let layer_rec = skia::canvas::SaveLayerRec::default()
-            .bounds(&layer_bounds)
-            .paint(&paint);
-        canvas.save_layer(&layer_rec);
-    }
+    let save_count = canvas.save();
+    begin_container(shared, canvas, element, tree, scale, false, opts)?;
 
     let children: Vec<Uuid> = element.children_ids_iter_forward(false).copied().collect();
     let child_opts = opts.for_children_of(element);
@@ -896,10 +875,7 @@ fn render_group(
         }
     }
 
-    if needs_layer {
-        canvas.restore(); // opacity/blend layer
-    }
-    canvas.restore();
+    canvas.restore_to_count(save_count);
     Ok(())
 }
 
@@ -958,36 +934,8 @@ fn render_frame(
     // rendered untransformed.
     let matrix = element.centered_transform();
 
-    canvas.save();
-
-    // Frame drop shadow: background + subtree silhouette, below the clip layer
-    // so it extends outside the frame bounds.
-    render_container_drop_shadows(shared, canvas, element, tree, scale, true, opts)?;
-
-    let needs_layer = element.needs_layer();
-
-    if needs_layer {
-        let mut paint = Paint::default();
-        paint.set_blend_mode(element.blend_mode().into());
-        paint.set_alpha_f(element.opacity());
-
-        // Frame-level layer blur
-        if let Some(blur) = element
-            .blur
-            .filter(|b| !b.hidden && b.blur_type == BlurType::LayerBlur && b.value > 0.0)
-        {
-            let sigma = radius_to_sigma(blur.value * scale);
-            if let Some(filter) = skia::image_filters::blur((sigma, sigma), None, None, None) {
-                paint.set_image_filter(filter);
-            }
-        }
-
-        let layer_bounds = element.extrect(tree, scale);
-        let layer_rec = skia::canvas::SaveLayerRec::default()
-            .bounds(&layer_bounds)
-            .paint(&paint);
-        canvas.save_layer(&layer_rec);
-    }
+    let save_count = canvas.save();
+    begin_container(shared, canvas, element, tree, scale, true, opts)?;
 
     // Clip fills + children only. Strokes render outside the content clip so
     // outer/center strokes are not trimmed (same as GPU render_shape_exit).
@@ -1005,8 +953,7 @@ fn render_frame(
         canvas.save();
         canvas.concat(&matrix);
         let mut renderer = VectorRenderer::new(canvas, shared, scale, true);
-        // The opacity/blend layer above carries the frame's layer blur.
-        renderer.blur_in_layer = needs_layer;
+        renderer.blur_in_layer = element.needs_layer();
         renderer.silhouette = opts.silhouette;
         renderer.draw_fills(element, &element.fills)?;
         renderer.draw_fill_inner_shadows(element)?;
@@ -1031,10 +978,57 @@ fn render_frame(
         canvas.restore();
     }
 
-    if needs_layer {
-        canvas.restore(); // opacity/blend layer
+    canvas.restore_to_count(save_count);
+    Ok(())
+}
+
+/// Like GPU and SVG, composite the shadow and content at the container's
+/// opacity. Content clipping and layer blur must leave the outer shadow alone.
+fn begin_container(
+    shared: &mut RenderResources,
+    canvas: &Canvas,
+    element: &Shape,
+    tree: ShapesPoolRef,
+    scale: f32,
+    draw_fills: bool,
+    opts: &TreeOpts,
+) -> Result<()> {
+    if !element.needs_layer() {
+        return render_container_drop_shadows(
+            shared, canvas, element, tree, scale, draw_fills, opts,
+        );
     }
-    canvas.restore();
+
+    let bounds = element.extrect(tree, scale);
+    let save_layer = |paint: &Paint| {
+        canvas.save_layer(
+            &skia::canvas::SaveLayerRec::default()
+                .bounds(&bounds)
+                .paint(paint),
+        );
+    };
+    let mut paint = Paint::default();
+    paint.set_blend_mode(element.blend_mode().into());
+    paint.set_alpha_f(element.opacity());
+    let mut blur = element
+        .blur
+        .filter(|b| !b.hidden && b.blur_type == BlurType::LayerBlur && b.value > 0.0)
+        .and_then(|blur| {
+            let sigma = radius_to_sigma(blur.value * scale);
+            skia::image_filters::blur((sigma, sigma), None, None, None)
+        });
+
+    // Without a shadow, one layer can apply both effects.
+    if element.drop_shadows_visible().next().is_none() {
+        paint.set_image_filter(blur.take());
+    }
+    save_layer(&paint);
+    render_container_drop_shadows(shared, canvas, element, tree, scale, draw_fills, opts)?;
+    if let Some(filter) = blur {
+        let mut content = Paint::default();
+        content.set_image_filter(filter);
+        save_layer(&content);
+    }
     Ok(())
 }
 
@@ -1062,16 +1056,20 @@ fn render_container_drop_shadows(
         let Some(filter) = shadow.get_drop_shadow_blur_filter() else {
             continue;
         };
+        let spread = opts.silhouette.unwrap_or(0.0) + shadow.spread.max(0.0);
+        let mut input_bounds = subtree_bounds;
+        if spread > 0.0 {
+            input_bounds.join(element.silhouette_rect().with_outset((spread, spread)));
+        }
         let mut paint = Paint::default();
         paint.set_image_filter(filter);
         canvas.save_layer(
             &skia::canvas::SaveLayerRec::default()
-                .bounds(&subtree_bounds)
+                .bounds(&input_bounds)
                 .paint(&paint),
         );
 
         // Spread grows every silhouette shape instead of dilating the layer.
-        let spread = opts.silhouette.unwrap_or(0.0) + shadow.spread.max(0.0);
         if draw_fills && element.has_only_image_fills() {
             canvas.save();
             canvas.concat(&matrix);
@@ -1136,8 +1134,7 @@ fn spread_shape(shape: &Shape, spread: f32) -> Cow<'_, Shape> {
 
 /// `shape` as drawn in a container's drop-shadow pass: grown by `spread` and
 /// solid black, since fill and stroke opacity don't affect the shadow (GPU).
-/// Image-only fills stay (export draws images opaque) and grow in
-/// `draw_image_silhouette` instead.
+/// Image-only fills keep their source alpha in `draw_image_silhouette`.
 fn silhouette_shape(shape: &Shape, spread: f32) -> Cow<'_, Shape> {
     let image_silhouette = shape.has_only_image_fills();
     let mut shape = if image_silhouette {
@@ -1277,9 +1274,44 @@ fn spread_mask_px_per_unit(canvas: &Canvas) -> f32 {
     }
 }
 
-/// Image fills as a drop-shadow silhouette: their alpha, grown by `spread`
-/// with the square dilate the GPU uses. Skia's `dilate` runs as SkSL per pixel
-/// on CPU canvases, so the mask grows by stamping instead.
+/// Square dilation takes the largest nearby alpha. Blending offset copies
+/// instead would darken translucent pixels each time they overlap.
+fn dilate_alpha(pixels: &mut [u8], width: usize, radius: usize) {
+    if radius == 0 {
+        return;
+    }
+    let height = pixels.len() / width;
+    // One sliding maximum per row, then per column. Each value enters and
+    // leaves the queue once. Strictly decreasing alpha bounds it to 256 items.
+    let mut queue = VecDeque::<(usize, u8)>::new();
+    let mut dilate_line = |start: usize, stride: usize, len: usize| {
+        queue.clear();
+        let mut next = 0;
+        for i in 0..len {
+            while queue.front().is_some_and(|&(pos, _)| pos + radius < i) {
+                queue.pop_front();
+            }
+            while next < len && next <= i + radius {
+                let alpha = pixels[start + next * stride];
+                while queue.back().is_some_and(|&(_, value)| value <= alpha) {
+                    queue.pop_back();
+                }
+                queue.push_back((next, alpha));
+                next += 1;
+            }
+            pixels[start + i * stride] = queue[0].1;
+        }
+    };
+    for row in 0..height {
+        dilate_line(row * width, 1, width);
+    }
+    for column in 0..width {
+        dilate_line(column, width, height);
+    }
+}
+
+/// Image fills as a drop-shadow silhouette: grow their alpha by `spread`
+/// without running a SkSL filter per pixel on CPU canvases.
 fn draw_image_silhouette(
     shared: &mut RenderResources,
     canvas: &Canvas,
@@ -1295,41 +1327,35 @@ fn draw_image_silhouette(
     bounds.outset((spread, spread));
     let px_per_unit = spread_mask_px_per_unit(canvas)
         .min(MAX_SPREAD_MASK_SIZE / bounds.width().max(bounds.height()));
-    let width = (bounds.width() * px_per_unit).ceil() as i32;
-    let height = (bounds.height() * px_per_unit).ceil() as i32;
+    let width = (bounds.width() * px_per_unit)
+        .ceil()
+        .min(MAX_SPREAD_MASK_SIZE) as i32;
+    let height = (bounds.height() * px_per_unit)
+        .ceil()
+        .min(MAX_SPREAD_MASK_SIZE) as i32;
     if width <= 0 || height <= 0 {
         return Ok(());
     }
 
     let info = skia::ImageInfo::new_a8((width, height));
-    let Some(mut surface) = skia::surfaces::raster(&info, None, None) else {
-        return Ok(());
-    };
+    let stride = width as usize;
+    let mut pixels = vec![0; stride * height as usize];
     {
+        let Some(mut surface) = skia::surfaces::wrap_pixels(&info, &mut pixels, stride, None)
+        else {
+            return Ok(());
+        };
         let mask = surface.canvas();
-        mask.clear(skia::Color::TRANSPARENT);
         mask.scale((px_per_unit, px_per_unit));
         mask.translate((-bounds.left, -bounds.top));
         draw_image_fills(shared, mask, shape, fills)?;
     }
 
-    // Square dilate: stamp the mask over itself at ±1, ±2, ±4… px per axis.
-    // No step goes past one beyond the reach so far, so the union has no gaps.
-    let radius = (spread * px_per_unit).round() as i32;
-    surface.canvas().reset_matrix();
-    for (dx, dy) in [(1, 0), (0, 1)] {
-        let mut reach = 0;
-        while reach < radius {
-            let step = (reach + 1).min(radius - reach);
-            let snapshot = surface.image_snapshot();
-            for sign in [-1, 1] {
-                let offset = ((sign * step * dx) as f32, (sign * step * dy) as f32);
-                surface.canvas().draw_image(&snapshot, offset, None);
-            }
-            reach += step;
-        }
-    }
-    let image = surface.image_snapshot();
+    dilate_alpha(&mut pixels, stride, (spread * px_per_unit).round() as usize);
+    let Some(image) = skia::images::raster_from_data(&info, skia::Data::new_copy(&pixels), stride)
+    else {
+        return Ok(());
+    };
     let dest = skia::Rect::from_xywh(
         bounds.left,
         bounds.top,
@@ -1356,7 +1382,7 @@ fn draw_image_fills(
 ) -> Result<()> {
     for fill in fills.iter().rev() {
         if let Fill::Image(image_fill) = fill {
-            draw_image_fill(shared, canvas, shape, image_fill, None)?;
+            draw_image_fill(shared, canvas, shape, image_fill, u8::MAX, None)?;
         }
     }
     Ok(())
@@ -1367,6 +1393,7 @@ fn draw_image_fill(
     canvas: &Canvas,
     shape: &Shape,
     image_fill: &crate::shapes::ImageFill,
+    opacity: u8,
     blur_filter: Option<&skia::ImageFilter>,
 ) -> Result<()> {
     // Use a CPU-backed image copy — GPU-backed images can't be drawn
@@ -1387,6 +1414,7 @@ fn draw_image_fill(
     clip_to_shape(canvas, shape, true);
 
     let mut paint = Paint::default();
+    paint.set_alpha(opacity);
     paint.set_anti_alias(true);
     if let Some(filter) = blur_filter {
         paint.set_image_filter(filter.clone());
@@ -1689,6 +1717,7 @@ fn draw_image_stroke(
 
     let mut image_paint = Paint::default();
     image_paint.set_blend_mode(skia::BlendMode::SrcIn);
+    image_paint.set_alpha(image_fill.opacity());
     image_paint.set_anti_alias(true);
     if let Some(filter) = shape.image_filter(1.) {
         image_paint.set_image_filter(filter);

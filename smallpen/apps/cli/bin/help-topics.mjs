@@ -1,6 +1,6 @@
 import { printText } from "./result-files.mjs";
 import { SmallPenError, vocabularyReference } from "@smallpen/core";
-import { commandContract } from "./command-contract.mjs";
+import { commandContract, TOKEN_USE_NOTE } from "./command-contract.mjs";
 import { CLI_RULES } from "./workflow.mjs";
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
@@ -86,6 +86,7 @@ function formatReference() {
     "Files: index.html (<title> name, <meta name=\"smallpen:package-id\">, theme defaults as data-GROUP on <html>, optional <meta name=\"smallpen:default-page\" content=\"Module/Page\">, <meta name=\"smallpen:canvas\" content=\"Name\"> for a canvas with no page yet); tokens.css; components/<Name>.html (only <sp-component> elements; one file may hold several); pages/[<Module>/]<Page>[.mobile|.tablet].html (a full HTML document; <head> holds meta, title and the tokens.css link); assets/ for images, assets/fonts/ for TTF/OTF/WOFF.",
     "Elements: <body> page root (desktop 1440x900, mobile 390x844, tablet 834x1194 unless w-/h- set); <div> container; <div data-shape=\"rectangle|ellipse|group|mask\"> (a mask's first child masks the rest and gives its size); <p> text with <span> runs and <br>; <img src>; <svg viewBox><path d></svg> (svg, ellipse, group and mask are page-only); <sp-use component props> a component copy whose children override named parts; <sp-component name props> with one shared element then <sp-variant when class> rules.",
     "Attributes: data-name (unique among siblings), data-text (string Token without --string-), data-visible (boolean Token without --flag-), data-flow and data-canvas on <body>. No style, <style> or <script>.",
+    "data-text supplies all displayed text. Inner text is a note. Omit <span> and <br> to avoid ignored_text_markup.",
     "Prototype: one attribute per trigger: data-click, data-press, data-hover, data-mouse-enter, data-mouse-leave, data-after-delay (boards only). Value: Module/Page, back, overlay:PAGE, toggle-overlay:PAGE, close-overlay[:PAGE] or an https/mailto/tel URL, then options after ;: delay: 1500ms; animation: dissolve|slide in|out left|right|up|down|push left 300ms ease-out [offset]; position: center|top-left|top-center|top-right|bottom-left|bottom-center|bottom-right|manual 20px 40px; relative-to: self (the element; on a copy's part, the copy)|page|an enclosing board or copy's name; close-outside; backdrop; preserve-scroll.",
     "Sizing and position mean what CSS means: w-[240px] or a size Token is fixed, w-fit hugs (flex and grid containers, copies, text), w-full or flex-1 fills a flex parent's room or a grid cell; min/max apply to a filling axis. Flex and grid stretch a child with no size across them (align-items defaults to stretch) unless the parent hugs that way. A copy without w-/h- is as big as its component. Without flex or grid, and for absolute children, left/top/right/bottom/inset place children in the board: right alone pins the right edge, left with right stretches with the parent. Text hugs until it has a width or is stretched, then wraps; spaces fold as in HTML (whitespace-pre-wrap keeps them). Text without type-/font- is Source Sans Pro 14px; other fonts need @font-face in tokens.css and a file in assets/fonts/.",
     "Classes and Token variables: smallpen help rules classes.",
@@ -95,6 +96,7 @@ function formatReference() {
 function classReference() {
   const vocabulary = vocabularyReference();
   return [
+    "token_class_overridden names a class that loses its Token binding. Keep one class per field. For a translucent color use a #RRGGBBAA Token instead of bg-brand/50. Gradient stops require hex colors. Use a separate paint layer for var(--color-brand).",
     "Write Tailwind v4 classes; they mean what Tailwind and CSS mean. A value is one of three kinds. A design decision is a Token named for its role (p-card, bg-surface, rounded-control, type-title): the normal way. A one-off is a bracket literal (p-[13px], bg-[#2563eb]). Tailwind's default scale (p-4 is 16px, rounded-lg 8px, text-sm 14px/20px, font-bold, shadow-md, leading-6) reads as the same raw values, never as Tokens; a package Token of that name wins. check names a raw value that recurs: if the places are one decision, give it a Token.",
     `Token variables: ${vocabulary.tokenPrefixes.map(({ variable, type }) => `${variable} ${type}`).join("; ")}. Values: px lengths, #hex colors, CSS box-shadow, font shorthand "600 14px/1.4 \"Family\"", quoted strings, true/false, var(--alias). A class names a Token without its type prefix: --color-surface is bg-surface.`,
     "Beyond CSS, from the App: type-<Token> (a leading-, text-, font- or tracking- class on the same text replaces that field and warns); pin-x-center|scale, pin-y-center|scale; border-inside|center|outside, border-mixed; hidden keeps a layer but does not draw it, shown draws it, and _hidden does so for one shadow, blur or stroke; viewer-hidden; fixed-scroll keeps a layer in place while scrolling, scroll-normal resets it; flip-x|y; text-ltr|rtl; fill-*/stroke-* on svg; linear-gradient(from_x_y_to_x_y,…) for points CSS cannot say.",
@@ -106,27 +108,47 @@ function classReference() {
 const inputs = {
   init: "init",
 };
-const themeNote = "Copy a path from view PACKAGE, e.g. --theme color/dark. Use one option per group. Compare light and dark in separate calls.";
+const themeNote = "Copy a path from view PACKAGE, e.g. --theme color/dark. Use one option per group. Groups apply in order of first appearance in tokens.css. Compare light and dark in separate calls.";
 const draftNote = "Use a new page name for drafts. --draft FILE uses the file name. Only --draft - accepts --draft-name NAME.";
+export const conflictNote = "On output_artifact_conflict, change --output to keep Token files, PNG evidence and HTML reviews separate.";
 const notes = {
+  tokens: [TOKEN_USE_NOTE],
+  "token-export": [
+    "--output DIR names a directory. Omit it for fresh temporary files on each call. Without --by the file is tokens.json or tokens.css. files lists all selected outputs. changedFiles lists only the ones written this time. Check warnings for older files left in the directory.",
+    "Repeating an identical export leaves files untouched and reports writeState unchanged. An unmatched filter stops before writing. --by exports all options even when --theme chooses one from that group.",
+    "CSS preserves var() references. A filtered export lists required variables outside the selection in warnings[].variables.",
+    conflictNote,
+  ],
+  changes: [
+    "Use --since REVISION for a net design diff, including direct edits. Without it the history lists recorded batches only. Use --limit 0 for counts and --offset N to page through details.",
+  ],
   view: [
-    "Start with --as text. Choose --page, --component, --token, --canvas or the whole package. Inspect a page with --as spec. Read --as issues for a read-only check.",
+    "Use --limit 0 to count rows. --pages can page through PNGs and wireframes. Single images and wireframes are returned whole. Use --scale for PNG only.",
+    "Start with --as text. Choose --page, --component, --token, --canvas or the whole package. Inspect a page with --as spec. Read --as issues for a read-only check. Page issue checks cover every version unless --platform or --element narrows the target. Only PNG previews accept --output.",
+    "--pages reports selection.themes for wireframes and PNGs. Check items[].renderHash against each PNG's SHA-256.",
     themeNote,
     draftNote,
     "Component catalogs show representative samples; preview.components reports shownVariants, totalVariants and omittedVariants for each component. view PACKAGE --component NAME --as png shows all its variants. Component regions keep authored alpha without added backgrounds; component notes use larger bold text on transparent space, with no background or frame and clear separation from samples.",
   ],
   export: [
-    "Use --format spec for implementation, wireframe for structure or png for appearance. Compare layout.hash. Inspect images only if you can see them.",
+    "Choose --format spec for implementation, wireframe for structure or png for appearance. Compare layout.hash.",
     "--format png --evidence --output Review.png saves all three from one layout. Read issues in the JSON at evidencePath.",
     themeNote,
     draftNote,
-    "Whole-component PNG/wireframe exports show every variant, matching view. --variant or --element selects one definition target. Whole-component sheet evidence describes a catalog layout; select a variant for its authored geometry and sources.",
-    "--format html --canvas NAME --output DIR writes an offline page/state review with grouping, search, native PNG hotspots and local spec/evidence links. --page exports every version unless --platform selects one. No selector requires exactly one canvas. One theme combination is exported; unsupported prototype actions and unknown/hidden geometry stay unresolved. Existing output files and source Packages are never replaced.",
-    "HTML renders each page in an isolated native worker and reports progress to stderr. The included project default page opens first; prototype starts are the fallback.",
+    "Component PNGs and wireframes show every variant. Use --variant or --element for the original geometry and sources of one target.",
+    "--format html --canvas NAME --output DIR needs a new or empty directory. Omit --canvas for a single canvas. --page exports all versions unless --platform selects one. Check manifest.json for unresolved links.",
+    "PNG and text exports replace existing output files. Check writeState and changedFiles. Use --evidence again on stale_evidence.",
+    conflictNote,
+    "HTML opens the project default page or a prototype start. Progress requires an interactive terminal.",
   ],
   check: [
-    "check accepts valid edits for rollback. For a read-only review use view PACKAGE --as issues.",
-    "--render checks every version of a page or variant of a component unless narrowed by --platform or --variant. Read render.issues and render.coverage even on exit 0. Add --all-themes for every combination.",
+    "check accepts valid edits across the package. Use view PACKAGE --as issues for read-only review.",
+    "Read --json writeState, changedFiles and previousRevision even on failure. If unknown, inspect files first. Replays include originalResult.",
+    "Use gate.revert.argv with optional --file PATH. Check gate.revertStatus even on exit 1. On stale_content, stale_revision or stale_revert, check again without --revert.",
+    "--if-revision guards the accepted version. --if-content pins revision from view without a draft, or contentRevision from check. Keep --request-id for retries, paging and timeout changes.",
+    "--render checks all versions or variants unless narrowed by --platform, --variant or --element. An element selects one version or variant. Confirm render.target.",
+    "--all-themes covers every combination. Read renderOk, render.visualStatus, render.issueCount, render.issues and render.coverage even on exit 0.",
+    "--limit 0 counts issues. For paging omit --full.",
     themeNote,
     draftNote,
   ],
@@ -182,7 +204,7 @@ export function helpTopic(topic, section, { full = false } = {}) {
         "Inspect with view PACKAGE --page NAME --as spec. Save with export PACKAGE --page NAME --format spec --output FILE. For read-only checks use view PACKAGE --as issues.",
         themeNote,
         "For a diff after someone edits a package use changes PACKAGE --since REVISION.",
-        "Design by editing the package's HTML files directly (help rules format, help rules classes); read and search them as files. After every edit run check: it accepts the files that pass and rejects the ones with errors, and check --revert puts those back. check --render and view draw the design. Common rules: help rules.",
+        "Design by editing the package's HTML files directly (help rules format, help rules classes); read and search them as files. After every edit run check: it accepts the files that pass and rejects the ones with errors, and gate.revert.argv restores those exact edits. check --render and view draw the design. Common rules: help rules.",
         "Scene guidance for complete designs and component/content previews: help skills.",
         "One .smallpen directory is one Canonical Package. Each call is independent; there is no current selection, current page, or cross-call session state.",
         "Reads start small. --full expands data; large results use a temporary resultFile with SHA-256. --stdout explicitly allows large stdout. Random names share one temporary folder; files older than 30 minutes are cleaned each invocation. --output retains exports.",

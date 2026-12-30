@@ -49,19 +49,17 @@ export function writeTokenCell(sets, setId, template, value, newTokenId) {
   const set = sets.find((candidate) => candidate.id === setId);
   if (!set) fail("unknown_token_set", `Token Set does not exist: ${setId}`);
   const existing = set.tokens.find((token) => token.name === template.name);
-  return {
-    setId,
-    created: !existing,
-    token: existing
-      ? { ...structuredClone(existing), value: structuredClone(value) }
-      : {
-          id: newTokenId(),
-          name: template.name,
-          type: template.type,
-          description: template.description ?? "",
-          value: structuredClone(value),
-        },
+  const token = existing ? structuredClone(existing) : {
+    id: newTokenId(),
+    name: template.name,
+    type: template.type,
+    description: template.description ?? "",
   };
+  const source = existing ?? template;
+  if (source.cssLiteral && source.value === value) token.cssLiteral = true;
+  else delete token.cssLiteral;
+  token.value = structuredClone(value);
+  return { setId, created: !existing, token };
 }
 
 // App matrix columns come from the native Set paths, not a theme's dependency

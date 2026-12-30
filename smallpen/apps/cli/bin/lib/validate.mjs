@@ -3,11 +3,11 @@ import { resolveWorkspace } from "@smallpen/local-package";
 import { themeSettings } from "../design-output.mjs";
 import { artifactPath } from "../result-files.mjs";
 import { runValidationJobs } from "../validation-runner.mjs";
-import { designSelector, flag, lookPass, option, pagination } from "./args.mjs";
+import { designSelector, flag, fullWithoutPage, lookPass, option, pagination } from "./args.mjs";
 import { designForCommand } from "./design.mjs";
 import { pageItems, previewNote, terminalProgress, writeAtomic } from "./output.mjs";
 import {
-  nameTargetArgs,
+  resolveNamedTarget,
   packageNameIssues,
   selectionNames,
   tokenWorkspace,
@@ -54,23 +54,39 @@ async function validationJobs(workspace, args) {
   );
 }
 
+// Full issue reports historically include every finding. Preserve that
+// contract, explain it when paging was requested, and allow count-only reads.
+export function issuePage(issues, args, unpaged = false) {
+  if (unpaged || fullWithoutPage(args)) return { issues };
+  const request = pagination(args);
+  if (flag(args, "--full") && request.limit > 0)
+    return { issues, paginationNote: "--full returns all issues. Omit --full to use --limit and --offset, or pass --limit 0 for the count." };
+  const { items, page } = pageItems(issues, request);
+  const paginationNote = page.limit === 0 ? "Count only. Use a positive --limit to read the findings."
+    : page.offset && page.offset >= page.total ? `The requested --offset ${page.offset} is past the last finding. Start at --offset 0.`
+    : undefined;
+  return { issues: items, page, ...(paginationNote ? { paginationNote } : {}) };
+}
+
 // The rendering checks (text fit, bounds, overlaps, contrast) of the
 // selected pages and components, as check --render reports them. Targets are
 // named the way view names them.
-export async function renderReport(packagePath, args, { unpaged = false } = {}) {
-  const targets = await nameTargetArgs(packagePath, args, { every: true });
-  const validateArgs = [...args, ...targets];
+export async function renderReport(packagePath, args, { unpaged = false, resolution } = {}) {
+  const { ids, target, scopeNote } = await resolveNamedTarget(packagePath, args, { every: true, snapshot: resolution?.workspace });
+  const validateArgs = [...args, ...ids];
   // A named page or component reads like the whole-package report;
   // --full keeps every stored check.
   const named = !flag(args, "--full") &&
     (option(args, "--page") !== undefined || option(args, "--component") !== undefined);
-  const report = await validateCommand(packagePath, validateArgs, { named, unpaged });
+  const report = await validateCommand(packagePath, validateArgs, { named, unpaged, resolution });
+  if (target) report.target = target;
+  if (scopeNote) report.scopeNote = scopeNote;
   // Sizes the preview cannot compute: one note, not one issue each.
   const limits = (report.issues ?? []).filter((issue) => issue.code === "layout_projection_partial");
   if (limits.length && !flag(args, "--full")) {
     report.issues = report.issues.filter((issue) => issue.code !== "layout_projection_partial");
     report.issueCount = (report.issueCount ?? limits.length) - limits.length;
-    if (!report.issueCount) report.visualStatus = "no-issues-found";
+    if (!report.issueCount) report.visualStatus = report.coverage.complete ? "no-issues-found" : "partial";
     report.previewNote = previewNote(limits.length);
   }
   return report;
@@ -117,20 +133,18 @@ async function validateWholePackage(packagePath, args, workspace, resolution, { 
   // Layout limits belong to the tool, with full diagnostics kept separately
   // from design issues and every skipped layout check counted in coverage.
   const limits = issues.filter((issue) => issue.code === "layout_projection_partial");
-  const notChecked = skipped.filter((skip) => skip.check !== "visual-intent");
   const full = flag(args, "--full");
   const found = [...extraIssues, ...(only ? [] : packageNameIssues(workspace)), ...issues.filter((issue) => issue.code !== "layout_projection_partial")];
   const design = full ? found : foldFontFallbacks(found).map(publicIssue);
-  const page = pageItems(design, pagination(args));
+  const complete = checked.length > 0 && !unreadable && !skipped.length && !outcome.interrupted;
   return {
     packageId: product.manifest.packageId,
     ...workspaceRevisions(product, workspace.foundation, workspace.libraries),
     status: outcome.interrupted ? "interrupted" : outcome.results.some(result => result.error) ? "partial" : unreadable ? "invalid" : "valid",
     dataStatus: unreadable ? "invalid" : "valid",
-    visualStatus: design.length ? "issues" : outcome.interrupted ? "partial" : "no-issues-found",
+    visualStatus: !targets.length ? "not-checked" : design.length ? "issues" : complete ? "no-issues-found" : "partial",
     issueCount: design.length,
-    issues: full || unpaged ? design : page.items,
-    ...(full || unpaged ? {} : { page: page.page }),
+    ...issuePage(design, args, unpaged),
     ...(limits.length
       ? { previewNote: previewNote(limits.length) }
       : {}),
@@ -139,7 +153,7 @@ async function validateWholePackage(packagePath, args, workspace, resolution, { 
     selection: { themes: themeSettings(workspace).selection.themes },
     coverage: {
       // Every target drawn and every check run on it.
-      complete: unreadable === 0 && notChecked.length === 0 && !outcome.interrupted,
+      complete,
       ...executionCoverage(outcome),
       targetCount: checked.length,
       // By name, short: "Home (desktop)", "Button (Style=primary)".
@@ -151,9 +165,9 @@ async function validateWholePackage(packagePath, args, workspace, resolution, { 
         return groups;
       }, {})).map(([key, list]) => key.startsWith("component:") && list.length > 1
         ? `${key.slice(10)} (${list.length} variants)` : targetLabel(list[0])),
-      skippedCount: notChecked.length,
+      skippedCount: skipped.length,
       // One line per kind of check the tool could not run, with where.
-      skipped: Object.values(notChecked.reduce((groups, skip) => {
+      skipped: Object.values(skipped.reduce((groups, skip) => {
         const code = skip.code ?? skip.check ?? "skipped";
         const group = (groups[code] ??= { code, check: skip.check, count: 0, reason: skip.reason ?? skip.message, where: [], ...(full ? { details: [] } : {}) });
         group.count += 1;
@@ -172,7 +186,9 @@ async function validateWholePackage(packagePath, args, workspace, resolution, { 
     },
     ...(hints.length ? { hints } : {}),
     // Checks prove geometry, text fit and contrast, not taste.
-    note: "Automated checks cannot prove a design looks right; look at the PNG of the combinations that matter.",
+    note: !targets.length
+      ? "No targets to render. Add a page or component to run visual checks."
+      : "Automated checks cannot prove a design looks right; look at the PNG of the combinations that matter.",
     warnings: [
       ...(resolution.warnings ?? []),
       ...[resolution.workspace?.foundation, resolution.workspace?.product].filter(Boolean).flatMap(packageFormatWarnings),
@@ -299,7 +315,7 @@ async function validateTargets(workspace, args) {
     coverage: {
       ...(reports[0]?.coverage ?? empty.coverage),
       ...executionCoverage(outcome),
-      complete: !outcome.interrupted && reports.every(report => report.coverage.complete),
+      complete: reports.length > 0 && !outcome.interrupted && reports.every(report => report.coverage.complete),
       targets: reports.map((report) => ({ ...selectionNames(workspace, report.selection), ...report.selection })),
       targetCount: reports.length,
       nodeCount: reports.reduce(
@@ -354,7 +370,7 @@ async function validateTargets(workspace, args) {
   return visual;
 }
 
-export async function validateCommand(packagePath, args, { named = false, targets, extraIssues, unpaged = false } = {}) {
+export async function validateCommand(packagePath, args, { named = false, targets, extraIssues, unpaged = false, resolution } = {}) {
   if (
     flag(args, "--all") &&
     !option(args, "--component-id") &&
@@ -364,7 +380,7 @@ export async function validateCommand(packagePath, args, { named = false, target
       "missing_check_target",
       "--all requires one --component-id or one --screen-id",
     );
-  const resolution = await resolveWorkspace(packagePath);
+  resolution ??= await resolveWorkspace(packagePath);
   const staleInstances = workspaceStaleInstances(resolution);
   if (resolution.status === "repair") {
     throw new SmallPenError(
@@ -387,7 +403,7 @@ export async function validateCommand(packagePath, args, { named = false, target
       { instances: staleInstances },
     );
   }
-  const workspace = await tokenWorkspace(packagePath, args);
+  const workspace = await tokenWorkspace(packagePath, args, resolution.workspace);
   if (targets) return validateWholePackage(packagePath, args, workspace, resolution, { only: targets, extraIssues, unpaged });
   const targeted = [
     "--screen-id",
@@ -432,19 +448,14 @@ export async function validateCommand(packagePath, args, { named = false, target
     skippedCount: visual.coverage.skipped.length,
     skipped: unpaged ? visual.coverage.skipped : visual.coverage.skipped.slice(0, 10),
   };
-  const page = pageItems(visual.issues, pagination(args));
-  visual = {
-    ...visual,
-    issues: unpaged || flag(args, "--full") ? visual.issues : page.items,
-    page: page.page,
-  };
+  visual = { ...visual, ...issuePage(visual.issues, args, unpaged) };
   return {
     foundationRevision: resolution.workspace.foundation?.revision,
     packageId: resolution.workspace.product.manifest.packageId,
     revision: resolution.workspace.product.revision,
     status: "valid",
     dataStatus: "valid",
-    visualStatus: visual.issueCount ? "issues" : "no-issues-found",
+    visualStatus: visual.issueCount ? "issues" : visual.coverage.complete ? "no-issues-found" : "partial",
     interactionStatus: visual.interactionStatus ?? "not-checked",
     ...visual,
     warnings: [

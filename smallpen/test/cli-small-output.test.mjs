@@ -182,15 +182,23 @@ test("evidence uses unique files and keeps earlier evidence for 30 minutes", asy
   assert.deepEqual(await readFile(first.value.evidencePath), firstBytes);
 });
 
-test("schema exposes one stable contract revision without repeating it in package summaries", async () => {
+test("machine-readable receipts identify the contract separately from the package revision", async () => {
   const index = await run(["schema", "--json"]);
   const detail = await run(["schema", "command", "view", "--json"]);
   assert.match(index.value.contractRevision, /^[a-f0-9]{64}$/);
   assert.equal(index.value.contractRevision, detail.value.contractRevision);
   const view = await run(["view", roundtrip, "--page", "Round Trip", "--json"]);
   assert.equal(view.value.formatCapabilities, undefined);
-  assert.equal(view.value.contractRevision, undefined);
+  assert.equal(view.value.contractRevision, index.value.contractRevision);
   assert.equal(view.value.revision, await revisionOf(roundtrip));
+  for (const args of [
+    ["token", "list", roundtrip], ["token", "export", roundtrip],
+    ["export", roundtrip, "--page", "Round Trip", "--format", "png"],
+    ["changes", roundtrip, "--since", view.value.revision],
+  ]) {
+    const { value } = await run([...args, "--json"]);
+    assert.equal(value.contractRevision, index.value.contractRevision, args.join(" "));
+  }
 });
 
 test("a large individual target cannot exceed the default output budget", async () => {

@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { watch } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { resolve } from "node:path";
 
 import {
   canonicalJSON,
@@ -18,40 +17,10 @@ import {
   openPackage,
   updateFontFamily as updatePackageFontFamily,
 } from "./local-package.mjs";
-import { statPackageFiles } from "./html-store.mjs";
+import { PackageMonitor } from "./package-monitor.mjs";
 
 const MAX_CHANGE_HISTORY = 200;
 const DEFAULT_TOKEN_ENTRY = "tokens/tokens.json";
-// File systems with coarse timestamps (HFS+, FAT) can hide a same-size edit
-// made in the same timestamp granule as the fingerprint. A fingerprint that
-// contains a timestamp this recent is never trusted to skip a reload.
-const FINGERPRINT_SETTLE_MS = 2000;
-
-// A cheap stat-only fingerprint of every file in the Package. Commits
-// replace the whole directory, and external edits add files or change a
-// file's size or timestamps, so an unchanged fingerprint means a full reload
-// would read the same content.
-async function packageFingerprint(packagePath) {
-  let stats;
-  try {
-    stats = await statPackageFiles(packagePath);
-  } catch {
-    return undefined;
-  }
-  const parts = [];
-  let newest = 0;
-  for (const [path, info] of stats) {
-    parts.push(`${path}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`);
-    newest = Math.max(newest, info.mtimeMs, info.ctimeMs);
-  }
-  if (Date.now() - newest < FINGERPRINT_SETTLE_MS) return undefined;
-  return parts.join("|");
-}
-
-// The package's own files, as read: an added or removed file changes it.
-function diskEntries(snapshot) {
-  return [...(snapshot.files?.keys() ?? []), ...(snapshot.assets?.keys() ?? [])].sort();
-}
 
 // Projects an in-memory default Token library into a Package that has none,
 // so opening never writes. The first commit made against the projected
@@ -161,17 +130,13 @@ export class LocalPackageBackend {
   #confirmedBatches = new Map();
   #commitQueue = Promise.resolve();
   #defaultTokenLibrary;
-  #diskEntries = [];
+  #monitor;
   #fingerprint;
   #listeners = new Set();
   #packagePath;
-  #pollTimer;
   #projection;
-  #refreshPromise;
   #redoStack = [];
-  #timer;
   #undoStack = [];
-  #watchers = [];
 
   changes = [];
   snapshot;
@@ -197,13 +162,29 @@ export class LocalPackageBackend {
     this.#undoStack = [];
     this.#changeSequence = 0;
     this.changes = [];
-    const disk = await openPackage(resolve(locator));
+    const { disk, stats, directories } = await this.#read(resolve(locator));
     this.#packagePath = disk.locator;
     this.snapshot = await this.#project(disk);
-    this.#fingerprint = undefined;
+    this.#fingerprint = stats;
     this.#markReady();
-    this.#startWatchers();
+    this.#monitor = new PackageMonitor(disk.locator, (paths) =>
+      this.#enqueue(() => this.#performRefresh(paths)),
+    );
+    await this.#monitor.sync(directories);
     return this.snapshot;
+  }
+
+  // Use the scan that preceded the read. A second scan afterwards could
+  // accidentally mark a newer, unseen external write as already consumed.
+  async #read(locator) {
+    let stats, directories;
+    const disk = await openPackage(locator, {
+      onScan(files, folders) {
+        stats = files;
+        directories = folders;
+      },
+    });
+    return { disk, stats, directories };
   }
 
   async #project(disk) {
@@ -215,7 +196,6 @@ export class LocalPackageBackend {
       snapshot === disk
         ? undefined
         : { diskRevision: disk.revision };
-    this.#diskEntries = diskEntries(disk);
     return snapshot;
   }
 
@@ -279,7 +259,6 @@ export class LocalPackageBackend {
   }
 
   async save() {
-    await this.#commitQueue;
     const refreshed = await this.refresh();
     if (!refreshed) {
       throw new SmallPenError(
@@ -344,40 +323,31 @@ export class LocalPackageBackend {
     return () => this.#listeners.delete(listener);
   }
 
-  refresh() {
-    if (this.#refreshPromise) return this.#refreshPromise;
-    const running = this.#performRefresh();
-    const tracked = running.finally(() => {
-      if (this.#refreshPromise === tracked) this.#refreshPromise = undefined;
-    });
-    this.#refreshPromise = tracked;
-    return tracked;
+  // A disk read must never publish an old snapshot over a completed commit.
+  #enqueue(operation) {
+    const pending = this.#commitQueue.then(operation);
+    this.#commitQueue = pending.then(() => undefined, () => undefined);
+    return pending;
   }
 
-  async #performRefresh() {
+  refresh() {
+    return this.#enqueue(() => this.#performRefresh());
+  }
+
+  async #performRefresh(paths) {
     if (!this.#packagePath) return undefined;
     try {
-      // Stat before reading: a change that lands during the read alters the
-      // next fingerprint, so it is never hidden behind this one.
-      const entries = this.#diskEntries;
-      const fingerprint = await packageFingerprint(this.#packagePath);
-      if (
-        fingerprint !== undefined &&
-        fingerprint === this.#fingerprint &&
-        this.status.state === "ready"
-      ) {
+      if (this.status.state === "ready" && await this.#monitor.unchanged(this.#fingerprint, paths)) {
         return this.snapshot;
       }
-      const next = await this.#project(await openPackage(this.#packagePath));
-      this.#fingerprint =
-        canonicalJSON(entries) === canonicalJSON(this.#diskEntries)
-          ? fingerprint
-          : undefined;
+      const { disk, stats, directories } = await this.#read(this.#packagePath);
+      const next = await this.#project(disk);
+      this.#fingerprint = stats;
+      await this.#monitor.sync(directories);
       const recovered = this.status.state === "repair";
       if (next.revision === this.snapshot?.revision) {
         this.#markReady();
         if (recovered) {
-          this.#startWatchers();
           this.#emit({ snapshot: next, type: "external-recovered" });
         }
         return next;
@@ -393,7 +363,6 @@ export class LocalPackageBackend {
       this.snapshot = next;
       this.#markReady();
       this.#recordChange(change);
-      this.#startWatchers();
       this.#emit({
         change,
         historyCleared,
@@ -416,21 +385,16 @@ export class LocalPackageBackend {
         this.#emit({ error, snapshot: this.snapshot, status: this.status, type: "invalid-external-state" });
       }
       this.#fingerprint = undefined;
+      this.#monitor.retry();
       return undefined;
     }
   }
 
   async close() {
+    this.#monitor?.close();
     await this.#commitQueue;
-    clearTimeout(this.#timer);
-    this.#timer = undefined;
-    this.#closeWatchers();
-    await this.#refreshPromise;
-    clearTimeout(this.#timer);
-    this.#timer = undefined;
-    this.#closeWatchers();
+    this.#monitor = undefined;
     this.#packagePath = undefined;
-    this.#diskEntries = [];
     this.#fingerprint = undefined;
     this.#projection = undefined;
     this.snapshot = undefined;
@@ -442,9 +406,7 @@ export class LocalPackageBackend {
 
   #commit(batch, historyMode) {
     const execute = async () => {
-      await this.#refreshPromise;
       this.#assertWritable();
-      this.#closeWatchers();
       try {
         const identity = canonicalJSON({
           baseRevision: batch.baseRevision,
@@ -460,7 +422,6 @@ export class LocalPackageBackend {
               { batchId: batch.batchId },
             );
           }
-          this.#startWatchers();
           return { ...confirmed.result, duplicate: true };
         }
         const result = await this.#applyCommitted((options) =>
@@ -482,23 +443,16 @@ export class LocalPackageBackend {
         });
         return result;
       } catch (error) {
-        this.#startWatchers();
+        this.#monitor.schedule();
         throw error;
       }
     };
-    const pending = this.#commitQueue.then(execute, execute);
-    this.#commitQueue = pending.then(
-      () => undefined,
-      () => undefined,
-    );
-    return pending;
+    return this.#enqueue(execute);
   }
 
   #write(operation) {
     const execute = async () => {
-      await this.#refreshPromise;
       this.#assertWritable();
-      this.#closeWatchers();
       try {
         let value;
         const result = await this.#applyCommitted(async (options) => {
@@ -517,16 +471,11 @@ export class LocalPackageBackend {
         });
         return value ?? result;
       } catch (error) {
-        this.#startWatchers();
+        this.#monitor.schedule();
         throw error;
       }
     };
-    const pending = this.#commitQueue.then(execute, execute);
-    this.#commitQueue = pending.then(
-      () => undefined,
-      () => undefined,
-    );
-    return pending;
+    return this.#enqueue(execute);
   }
 
   // Runs one write and adopts the Package state read under its write lock.
@@ -546,8 +495,7 @@ export class LocalPackageBackend {
     );
     this.#fingerprint = undefined;
     this.#markReady();
-    this.#startWatchers();
-    this.#scheduleRefresh();
+    this.#monitor.schedule();
     // Clients use the reported revision as their next base revision; while a
     // default Token library is projected that is the projected revision.
     return this.#projection
@@ -593,59 +541,6 @@ export class LocalPackageBackend {
     this.changes.push({ ...change, index: this.#changeSequence });
     this.#changeSequence += 1;
     if (this.changes.length > MAX_CHANGE_HISTORY) this.changes.shift();
-  }
-
-  // A pending refresh is never pushed back: a steady stream of external
-  // writes (or watcher events) must not postpone it indefinitely.
-  #scheduleRefresh() {
-    if (this.#timer) return;
-    this.#timer = setTimeout(() => {
-      this.#timer = undefined;
-      void this.refresh();
-    }, 120);
-  }
-
-  #startWatchers() {
-    this.#closeWatchers();
-    if (!this.#packagePath || !this.snapshot) return;
-    const parent = dirname(this.#packagePath);
-    const packageName = basename(this.#packagePath);
-    const addWatcher = (path, callback) => {
-      try {
-        const watcher = watch(path, callback);
-        watcher.on("error", () => this.#scheduleRefresh());
-        this.#watchers.push(watcher);
-      } catch {
-        // A concurrently replaced directory is covered by the parent watcher.
-      }
-    };
-    addWatcher(parent, (_eventType, filename) => {
-      if (filename && String(filename) !== packageName) return;
-      this.#scheduleRefresh();
-    });
-    const directories = new Set([this.#packagePath]);
-    for (const kind of Object.keys(this.snapshot.manifest.entries)) {
-      for (const entry of this.snapshot.manifest.entries[kind]) {
-        directories.add(dirname(join(this.#packagePath, entry)));
-      }
-    }
-    if (this.snapshot.blobs.size > 0) {
-      directories.add(join(this.#packagePath, "blobs"));
-    }
-    for (const directory of directories) {
-      addWatcher(directory, () => this.#scheduleRefresh());
-    }
-    this.#pollTimer = setInterval(() => this.#scheduleRefresh(), 1000);
-    this.#pollTimer.unref?.();
-  }
-
-  #closeWatchers() {
-    clearTimeout(this.#timer);
-    this.#timer = undefined;
-    clearInterval(this.#pollTimer);
-    this.#pollTimer = undefined;
-    for (const watcher of this.#watchers) watcher.close();
-    this.#watchers = [];
   }
 
   #emit(event) {

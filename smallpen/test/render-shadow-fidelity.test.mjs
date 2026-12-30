@@ -84,6 +84,42 @@ test("nested group opacity keeps each group's compositing boundary", async () =>
   assert.ok(pixel(90, 106).slice(0, 3).every((channel, i) => Math.abs(channel - [192, 128, 128][i]) <= 2));
 });
 
+for (const type of ["FRAME", "GROUP"]) {
+  test(`${type} opacity composites its drop shadow and content together`, async () => {
+    const frame = type === "FRAME";
+    const black = [{ color: "#000000", type: "solid" }];
+    const { pixel } = await renderNodes({
+      node_card: { id: "node_card", name: "Card", type,
+        x: 80, y: 96, width: 60, height: 60, opacity: 0.5,
+        shadow: [{ offsetX: -18, offsetY: 0, blur: 0, spread: 0, color: "#0000ff" }],
+        ...(frame ? { fills: black, "show-content": false, children: [] } : { children: ["node_face"] }) },
+      ...(!frame && { node_face: { id: "node_face", name: "Face", type: "RECTANGLE",
+        x: 0, y: 0, width: 60, height: 60, fills: black, children: [] } }),
+    }, ["node_card"]);
+    const shadow = pixel(70, 120);
+    assert.ok(shadow.every((channel, i) => Math.abs(channel - [128, 128, 255, 255][i]) <= 2),
+      `The outer shadow should be half-strength blue over white, got ${shadow}`);
+    assert.deepEqual(pixel(100, 120), pixel(130, 120), "blue must not bleed into the black face");
+    assert.ok(pixel(100, 120).slice(0, 3).every(channel => Math.abs(channel - 128) <= 2));
+  });
+}
+
+test("a frame's opacity scales the existing layer blur and shadow together", async () => {
+  const draw = opacity => renderNodes({
+    node_card: { id: "node_card", name: "Card", type: "FRAME",
+      x: 180, y: 96, width: 60, height: 60, children: [], opacity,
+      fills: [{ color: "#000000", type: "solid" }], "show-content": false,
+      blur: { type: "layer-blur", value: 10 },
+      shadow: [{ offsetX: -90, offsetY: 0, blur: 0, spread: 0, color: "#000000" }] },
+  });
+  const full = await draw(1);
+  const half = await draw(0.5);
+  assert.ok(full.ink(120, 120) > 0.95 && full.ink(210, 120) > 0.95);
+  for (const x of [84, 90, 96, 120, 174, 180, 186, 210]) {
+    assert.ok(Math.abs(half.ink(x, 120) - full.ink(x, 120) / 2) < 0.015, `at x=${x}`);
+  }
+});
+
 test("shape opacity composites fill and stroke together", async () => {
   const { pixel } = await renderNodes({
     node_shape: { id: "node_shape", name: "Shape", type: "RECTANGLE",

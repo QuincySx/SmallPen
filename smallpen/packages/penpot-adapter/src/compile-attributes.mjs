@@ -7,7 +7,7 @@ import { compileAppliedTokenBindings, compileAppliedTokens } from "./compile-tok
 
 const TYPOGRAPHY_OVERRIDE_FIELDS = {
   "font-family": "fontFamily", "font-size": "fontSize", "font-weight": "fontWeight",
-  "letter-spacing": "letterSpacing", "line-height": "lineHeight",
+  "font-style": "fontStyle", "letter-spacing": "letterSpacing", "line-height": "lineHeight",
 };
 const LAYOUT_OBJECT_ATTRS = new Set(["layout-gap", "layout-padding", "layout-item-margin", "constraints-h", "constraints-v", "exports", "pathData", "points"]);
 const LAYOUT_BOOL_ATTRS = new Set(["layout-item-absolute", "fixed-scroll"]);

@@ -64,6 +64,21 @@ async function packageFiles(path) {
   return files.sort();
 }
 
+test("a draft gives the working asset path for an image copied from a module", async context => {
+  const { path } = await workspace(context);
+  await mkdir(join(path, "assets"), { recursive: true });
+  await writeFile(join(path, "assets/blue.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#0000ff"/></svg>');
+  const input = page('<body><img src="../../assets/blue.svg" class="w-[10px] h-[10px]"></body>');
+  const args = ["check", path, "--draft", "-", "--json"];
+  const failed = JSON.parse((await run(args, { expected: 1, input })).stdout);
+  const problem = failed.issues.find(item => item.code === "missing_asset");
+  assert.ok(problem);
+  assert.ok(problem.message.includes('Use "../assets/blue.svg"'), problem.message);
+  const fixed = JSON.parse((await run(args, { input: input.replace("../../assets/", "../assets/") })).stdout);
+  assert.equal(fixed.ok, true);
+  assert.equal(fixed.writeState, "not-applied");
+});
+
 test("a draft file is checked, drawn and exported with the package's components, and the package is untouched", async (context) => {
   const { path, drafts } = await workspace(context);
   const before = await packageFiles(path);
@@ -99,6 +114,24 @@ test("a draft on standard input names its problems by line, and a broken draft w
   assert.match(stdout, /^failed: draft Option B: 1 error, 0 warnings; nothing was written to the package$/m);
   const viewed = await run(["view", path, "--draft", "-", "--as", "png"], { expected: 1, input: broken });
   assert.match(viewed.stdout, /<stdin>:9:3 error unknown_component/);
+});
+
+test("a desktop draft never includes the saved mobile version in checks or exports", async t => {
+  const { path, drafts } = await workspace(t);
+  await writeFile(join(path, "pages", "Trial.mobile.html"), SIGN_IN.replace("../demo.smallpen/tokens.css", "../tokens.css").replace("Sign in", "Saved"));
+  const before = await packageFiles(path);
+  const args = [path, "--draft", "-", "--draft-name", "Trial.html", "--json", "--stdout"];
+  const invoke = async (command, ...options) => JSON.parse((await run([command, ...args, ...options], { input: SIGN_IN })).stdout);
+  const exported = await invoke("export", "--format", "html", "--output", join(drafts, "review"));
+  assert.equal(exported.coverage.versionCount, 1);
+  assert.equal(exported.scope.platform, "desktop");
+  const view = await invoke("view", "--as", "issues");
+  assert.equal(view.coverage.targetCount, 1);
+  assert.equal(view.target.platform, "desktop");
+  const checked = await invoke("check", "--render");
+  assert.equal(checked.render.coverage.targetCount, 1);
+  assert.equal(checked.render.target.platform, "desktop");
+  assert.deepEqual(await packageFiles(path), before);
 });
 
 test("a draft's platform comes from its file name, and a page's name is not a draft's", async (context) => {
