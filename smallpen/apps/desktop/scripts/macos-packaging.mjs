@@ -37,9 +37,9 @@ export function resolveBuildTarget(
     throw new Error(
       `Build darwin/arm64 Desktop on macOS or Linux (host: ${hostPlatform}/${hostArch})`,
     );
-  if (windowsTarget && !(hostPlatform === "win32" && hostArch === "x64"))
+  if (windowsTarget && !["win32", "linux", "darwin"].includes(hostPlatform))
     throw new Error(
-      `Build win32/x64 Desktop on Windows x64 (host: ${hostPlatform}/${hostArch})`,
+      `Build win32/x64 Desktop on Windows, Linux or macOS (host: ${hostPlatform}/${hostArch})`,
     );
 
   const defaultSigner =

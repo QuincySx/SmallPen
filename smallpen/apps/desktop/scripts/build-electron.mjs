@@ -86,6 +86,7 @@ async function main() {
       {
         name: "smallpen-desktop",
         productName: "SmallPen",
+        author: "SmallPen",
         version: metadata.version,
         type: "module",
         main: "apps/desktop/src/electron-main.mjs",

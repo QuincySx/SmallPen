@@ -39,7 +39,7 @@ test("Mac checks find the newest ready stable archive even during partial public
   );
   assert.equal(
     update.url,
-    "https://github.com/SmallRaw/SmallPen/releases/download/v1.10.0/" + file,
+    "https://github.com/QuincySx/SmallPen/releases/download/v1.10.0/" + file,
   );
 });
 test("stable releases never downgrade or reinstall the current Mac app", async () => {

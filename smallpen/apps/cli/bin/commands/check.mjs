@@ -7,6 +7,7 @@ import {
   filesRevision,
   gateFiles,
   inspectMedia as inspectMediaBytes,
+  inspectRenderableFont,
   overlayDraft,
   packageIdOf,
   readAccepted,
@@ -171,7 +172,7 @@ async function renderSelection(root, pass, allThemes, resolution) {
     ...(first.scopeNote ? { scopeNote: first.scopeNote } : {}),
     ...(first.target ? { target: first.target } : {}),
     status, dataStatus: runs.some(({ report }) => report.dataStatus === "invalid") ? "invalid" : "valid",
-    visualStatus: status === "interrupted" || status === "partial" ? "partial" : allIssues.length ? "issues"
+    visualStatus: status === "interrupted" || status === "partial" ? "partial" : allIssues.some((issue) => issue.severity !== "info") ? "issues"
       : coverage.complete ? "no-issues-found" : first.visualStatus === "not-checked" ? "not-checked" : "partial",
     ...(Object.keys(target).length ? { selection: target } : {}),
     combinations: runs.map(({ themes }) => themes),
@@ -327,6 +328,10 @@ async function prepareDraft(packagePath, args) {
   };
 }
 
+const FONT_MIME_BY_EXT = { ttf: "font/ttf", otf: "font/otf", woff: "font/woff" };
+const inspectFontBytes = (bytes, path) =>
+  inspectRenderableFont(bytes, FONT_MIME_BY_EXT[path?.split(".").at(-1)?.toLowerCase()]);
+
 // The package's check with the draft as one more page; the draft's problems
 // name the draft's own file.
 async function checkDraft(draft) {
@@ -334,6 +339,7 @@ async function checkDraft(draft) {
   files.set(draft.path, draft.bytes);
   const result = await checkPackageFiles(files, {
     locator: draft.root,
+    inspectFont: inspectFontBytes,
     inspectMedia: (bytes) => {
       try {
         const info = inspectMediaBytes(bytes);
@@ -467,6 +473,7 @@ function rollbackSelection(only, reverted = []) {
 async function checkEdits(root, args, { readOnly = false } = {}) {
   const checkFiles = (files) => checkPackageFiles(files, {
     locator: root,
+    inspectFont: inspectFontBytes,
     inspectMedia: (bytes) => {
       try {
         const { mimeType, width, height } = inspectMediaBytes(bytes);

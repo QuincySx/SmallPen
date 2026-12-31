@@ -118,8 +118,11 @@ async function resources(engine, product, options) {
           })),
         });
         for (const variant of family.variants) {
+          const primaryBlob = Object.values(variant.files ?? {})[0]?.blob;
           fonts.push({
             fontId,
+            family: family.family,
+            sourcePath: primaryBlob && typeof snapshot.blobs?.pathOf === "function" ? snapshot.blobs.pathOf(primaryBlob) : undefined,
             weight: variant.weight,
             style: variant.style,
             load: async () => (await resolveFontResource(snapshot, variant, "sfnt")).bytes,

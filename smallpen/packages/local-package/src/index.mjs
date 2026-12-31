@@ -75,6 +75,7 @@ export { detectMediaType, inspectMedia } from "./media-inspect.mjs";
 export {
   fontVariantName,
   inspectFont,
+  inspectRenderableFont,
   prepareFontFiles,
   sfntToWoff,
   woffToSfnt,

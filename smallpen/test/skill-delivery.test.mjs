@@ -24,6 +24,7 @@ test("CLI discovery returns a readable independent Skill for either design workf
     assert.match(content, /^---\nname: smallpen-ui-design\n/);
     const version = JSON.parse(await readFile(join(root, "apps/cli/package.json"))).version;
     assert.ok(content.includes(`cli-version: "${version}"`));
+    assert.ok(content.includes(`- CLI version: ${version}.`));
     assert.ok(content.includes(`cli-contract-revision: "${contractRevision}"`));
     assert.equal(dirname(skill.path), skill.directory);
   }

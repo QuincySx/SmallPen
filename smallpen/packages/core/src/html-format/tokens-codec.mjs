@@ -236,7 +236,9 @@ export function decodeTokensCss(source, defaults = new Map(), idFor = (prefix, k
       if (!decoded) {
         const message = info.type === "font-size"
           ? `--${name}: use a positive font size in pixels, for example 16px`
-          : `--${name}: ${declaration.value} is not a valid ${info.type} value`;
+          : info.type === "shadow"
+            ? `--${name}: ${declaration.value} is not a valid shadow value; use offsets, blur, optional spread and a color, for example 0px 2px 8px 0px #00000059 or 0px 2px 8px rgba(0, 0, 0, 0.35)`
+            : `--${name}: ${declaration.value} is not a valid ${info.type} value`;
         issueAt(issues, "invalid_token_value", message, declaration.valueOffset);
         continue;
       }

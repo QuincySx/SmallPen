@@ -22,6 +22,7 @@ import {
 } from "@smallpen/core";
 
 import { defaultHistoryCacheRoot, HISTORY_CACHE_IDLE_MS } from "./history-cache.mjs";
+import { inspectRenderableFont } from "./font-convert.mjs";
 import { readRegularFile } from "./fs-utils.mjs";
 import { inspectMedia } from "./media-inspect.mjs";
 
@@ -185,6 +186,8 @@ function inspectMediaBytes(bytes) {
 }
 
 const IMAGE_PATH = /\.(?:png|jpe?g|gif|webp|svg)$/i;
+const FONT_PATH = /^assets\/fonts\/.+\.(?:ttf|otf|woff)$/i;
+const FONT_MIME = { ttf: "font/ttf", otf: "font/otf", woff: "font/woff" };
 
 export function validAssetFacts(facts) {
   return typeof facts?.sha256 === "string" && /^[a-f0-9]{64}$/.test(facts.sha256) &&
@@ -216,7 +219,8 @@ async function assetFacts(packagePath, packageId, stats, memo) {
     // not part of the package and never enter its revision or exports.
     if (isTextPath(path) || !path.startsWith("assets/")) return;
     const known = stored.get(path);
-    if (validAssetFacts(known) && known.size === info.size && known.byteLength === info.size &&
+    const fontFresh = !FONT_PATH.test(path) || known?.fontChecked === true;
+    if (validAssetFacts(known) && fontFresh && known.size === info.size && known.byteLength === info.size &&
         known.mtimeMs === info.mtimeMs && known.ctimeMs === info.ctimeMs && known.ino === info.ino) {
       facts.set(path, known);
       return;
@@ -231,6 +235,11 @@ async function assetFacts(packagePath, packageId, stats, memo) {
       byteLength: bytes.byteLength,
     };
     if (IMAGE_PATH.test(path)) Object.assign(entry, inspectMediaBytes(bytes) ?? {});
+    if (FONT_PATH.test(path)) {
+      entry.fontChecked = true;
+      const fontError = inspectRenderableFont(bytes, FONT_MIME[path.split(".").at(-1).toLowerCase()]);
+      if (fontError) entry.fontError = fontError;
+    }
     facts.set(path, entry);
     changed = true;
   }));

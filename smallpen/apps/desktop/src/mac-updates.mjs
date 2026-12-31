@@ -5,7 +5,7 @@ import { link, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 
-const repository = "SmallRaw/SmallPen";
+const repository = "QuincySx/SmallPen";
 const archive = "SmallPen-macOS-arm64-unsigned.zip";
 const manifest = "macos-arm64.json";
 const stable = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;

@@ -248,15 +248,30 @@ test("Desktop build target allows Linux cross-packaging for macOS arm64 with rco
       ),
     /macOS or Linux/,
   );
+  assert.deepEqual(
+    resolveBuildTarget(
+      ["--platform", "win32", "--arch", "x64"],
+      "linux",
+      "x64",
+      {},
+    ),
+    {
+      platform: "win32",
+      arch: "x64",
+      signer: undefined,
+      rcodesign: "rcodesign",
+      icon: windowsIcon,
+    },
+  );
   assert.throws(
     () =>
       resolveBuildTarget(
         ["--platform", "win32", "--arch", "x64"],
-        "linux",
+        "freebsd",
         "x64",
         {},
       ),
-    /Windows x64/,
+    /Windows, Linux or macOS/,
   );
   assert.throws(
     () => resolveBuildTarget(["--platform"], "linux", "x64", {}),

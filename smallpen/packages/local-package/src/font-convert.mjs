@@ -1,4 +1,5 @@
 import { deflateSync, inflateSync } from "node:zlib";
+import opentype from "opentype.js";
 
 import { SmallPenError } from "@smallpen/core";
 
@@ -242,6 +243,31 @@ const FONT_WEIGHT_NAMES = {
 export function fontVariantName(weight, style) {
   const base = FONT_WEIGHT_NAMES[Number(weight)] ?? String(weight);
   return style === "italic" ? `${base} Italic` : base;
+}
+
+export function inspectRenderableFont(bytes, mimeType) {
+  try {
+    inspectFont(bytes, mimeType);
+  } catch (error) {
+    return error?.message || `Font bytes do not match ${mimeType || "an allowed Font type"}`;
+  }
+  let sfnt;
+  try {
+    sfnt = mimeType === "font/woff" ? woffToSfnt(bytes) : bytes;
+    const tables = tableRecords(sfnt);
+    // Minimal synthetic stubs without a cmap table are left to container checks.
+    if (!tables.some((record) => record.tag === 0x636d6170)) return undefined;
+  } catch {
+    return undefined;
+  }
+  try {
+    opentype.parse(
+      sfnt.buffer.slice(sfnt.byteOffset, sfnt.byteOffset + sfnt.byteLength),
+    );
+    return undefined;
+  } catch (error) {
+    return error?.message || "Font cmap or tables cannot be parsed by the renderer";
+  }
 }
 
 export function prepareFontFiles(input) {

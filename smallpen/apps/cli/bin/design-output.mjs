@@ -286,18 +286,44 @@ export function selectedDesign(workspace, selector, target = {}) {
   };
 }
 
-function solidColor(node) {
-  if ((node.opacity ?? 1) !== 1 || node.fills?.length !== 1) return undefined;
-  const paint = node.fills[0];
-  if (
-    paint.type !== "solid" ||
-    (paint.opacity ?? 1) !== 1 ||
-    !/^#[0-9a-f]{6}$/i.test(paint.color ?? "")
-  )
-    return undefined;
-  return [1, 3, 5].map(
-    (offset) => parseInt(paint.color.slice(offset, offset + 2), 16) / 255,
+function parseSolidPaint(node) {
+  if ((node.opacity ?? 1) <= 0) return null;
+  if (node.type === "IMAGE" || Boolean(node.mediaRef)) return { kind: "complex" };
+  const visibleFills = (node.fills ?? []).filter((fill) => !fill.hidden);
+  if (visibleFills.length === 0) return null;
+  if (visibleFills.length !== 1) return { kind: "complex" };
+  const paint = visibleFills[0];
+  if (paint.type !== "solid") return { kind: "complex" };
+  const color = paint.color ?? "";
+  let hexAlpha = 1;
+  if (/^#[0-9a-f]{8}$/i.test(color)) {
+    hexAlpha = parseInt(color.slice(7, 9), 16) / 255;
+  } else if (!/^#[0-9a-f]{6}$/i.test(color)) {
+    return { kind: "complex" };
+  }
+  const alpha = Math.max(0, Math.min(1, hexAlpha * (paint.opacity ?? 1) * (node.opacity ?? 1)));
+  if (alpha <= 0) return null;
+  const rgb = [1, 3, 5].map(
+    (offset) => parseInt(color.slice(offset, offset + 2), 16) / 255,
   );
+  return { kind: "solid", rgb, alpha };
+}
+
+function solidColor(node) {
+  const paint = parseSolidPaint(node);
+  return paint?.kind === "solid" && paint.alpha >= 0.999 ? paint.rgb : undefined;
+}
+
+function blendRgb(fg, alpha, bg) {
+  return [0, 1, 2].map((index) => fg[index] * alpha + bg[index] * (1 - alpha));
+}
+
+function compositeOver(scrims, baseRgb) {
+  let color = baseRgb;
+  for (let index = scrims.length - 1; index >= 0; index -= 1) {
+    color = blendRgb(scrims[index].rgb, scrims[index].alpha, color);
+  }
+  return color;
 }
 const luminance = (rgb) =>
   rgb
@@ -534,17 +560,57 @@ export async function validateDesign(workspace, design) {
     outer.y <= inner.y + 0.5 &&
     outer.x + outer.width >= inner.x + inner.width - 0.5 &&
     outer.y + outer.height >= inner.y + inner.height - 0.5;
-  // The opaque solid paint right under a text: the last node painted
-  // before it that covers it (an ancestor, or a shape behind it).
-  const backdrop = (semantic) => {
+  // The effective backdrop under a node: resolves opaque solid paints,
+  // alpha-composites translucent solid scrims over opaque solid paints, and
+  // computes provable worst/best-case bounds when a solid scrim sits over
+  // an image or gradient.
+  const backdropPaint = (semantic) => {
+    const scrims = [];
+    let hitComplex = false;
+    const inspect = (raw) => {
+      const paint = parseSolidPaint(raw);
+      if (!paint) return undefined;
+      if (paint.kind === "complex") {
+        hitComplex = true;
+        return "stop";
+      }
+      if (paint.alpha >= 0.999) return { kind: "solid", rgb: compositeOver(scrims, paint.rgb) };
+      scrims.push(paint);
+      return undefined;
+    };
     for (let index = painted.indexOf(semantic) - 1; index >= 0; index -= 1) {
       const candidate = painted[index];
       const raw = nodes[candidate.id];
       if (raw.type === "TEXT" || !contains(candidate.bounds, semantic.bounds)) continue;
-      if ((raw.opacity ?? 1) !== 1) return undefined;
-      if (raw.fills?.length) return solidColor(raw);
+      if ((raw.opacity ?? 1) !== 1 && !(raw.fills ?? []).some((fill) => !fill.hidden)) {
+        hitComplex = true;
+        break;
+      }
+      const outcome = inspect(raw);
+      if (outcome === "stop") break;
+      if (outcome) return outcome;
     }
-    return undefined;
+    if (!hitComplex) {
+      for (const ancestor of [...design.ancestors].reverse()) {
+        if ((ancestor.opacity ?? 1) !== 1 && !(ancestor.fills ?? []).some((fill) => !fill.hidden)) {
+          hitComplex = true;
+          break;
+        }
+        const outcome = inspect(ancestor);
+        if (outcome === "stop") break;
+        if (outcome) return outcome;
+      }
+    }
+    if (scrims.length > 0 && (hitComplex || Boolean(design.component))) {
+      return {
+        kind: "bounded",
+        darkRgb: compositeOver(scrims, [0, 0, 0]),
+        lightRgb: compositeOver(scrims, [1, 1, 1]),
+        fromTransparentComponent: !hitComplex && Boolean(design.component),
+      };
+    }
+    if (hitComplex) return { kind: "unknown" };
+    return { kind: "transparent" };
   };
   const rootBounds = design.tree.root.bounds;
   const outside = (bounds, parent) =>
@@ -583,13 +649,8 @@ export async function validateDesign(workspace, design) {
     if (node.type !== "TEXT" && outline &&
       semantic.bounds && semantic.bounds.width <= 48 && semantic.bounds.height <= 48 &&
       ancestors.every((parent) => (parent.opacity ?? 1) === 1) && (outline.opacity ?? 1) === 1) {
-      let background = backdrop(semantic);
-      if (!background)
-        for (const ancestor of [...design.ancestors].reverse())
-          if (ancestor.fills?.length) {
-            background = solidColor(ancestor);
-            break;
-          }
+      const bg = backdropPaint(semantic);
+      const background = bg.kind === "solid" ? bg.rgb : undefined;
       const rgb = (hex) => [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16) / 255);
       // Its fill, if any, is the colour of what is under it: only the
       // outline shows the control.
@@ -611,28 +672,20 @@ export async function validateDesign(workspace, design) {
     }
     if (node.type === "TEXT" && node.text) {
       const foreground = solidColor(node);
-      let background = backdrop(semantic);
-      if (!background)
-        for (const ancestor of [...design.ancestors].reverse()) {
-          if (ancestor.fills?.length) {
-            background = solidColor(ancestor);
-            break;
-          }
-        }
+      const bg = backdropPaint(semantic);
       const rich = node.textBlocks?.some((block) =>
         block.runs?.some((run) => run.fills || run.textStyle),
       );
-      if (
-        foreground &&
-        background &&
+      const size = node.textStyle?.fontSize ?? 14,
+        weight = Number(node.textStyle?.fontWeight ?? 400);
+      const minimum =
+        size >= 24 || (size >= 18.67 && weight >= 700) ? 3 : 4.5;
+      const canCheck =
+        Boolean(foreground) &&
         !rich &&
-        ancestors.every((parent) => (parent.opacity ?? 1) === 1)
-      ) {
-        const ratio = contrast(foreground, background);
-        const size = node.textStyle?.fontSize ?? 14,
-          weight = Number(node.textStyle?.fontWeight ?? 400);
-        const minimum =
-          size >= 24 || (size >= 18.67 && weight >= 700) ? 3 : 4.5;
+        ancestors.every((parent) => (parent.opacity ?? 1) === 1);
+      if (canCheck && bg.kind === "solid") {
+        const ratio = contrast(foreground, bg.rgb);
         if (ratio < minimum)
           issues.push({
             code: "low_text_contrast",
@@ -642,6 +695,35 @@ export async function validateDesign(workspace, design) {
             minimum,
             message: `Text contrast ${Math.round(ratio * 100) / 100}:1 is below ${minimum}:1 against the solid paint under it; darken or lighten the text or its background`,
           });
+      } else if (canCheck && bg.kind === "bounded") {
+        const fgLum = luminance(foreground);
+        const darkLum = luminance(bg.darkRgb);
+        const lightLum = luminance(bg.lightRgb);
+        const minRatio =
+          fgLum >= Math.min(darkLum, lightLum) && fgLum <= Math.max(darkLum, lightLum)
+            ? 1
+            : Math.min(contrast(foreground, bg.darkRgb), contrast(foreground, bg.lightRgb));
+        const maxRatio = Math.max(contrast(foreground, bg.darkRgb), contrast(foreground, bg.lightRgb));
+        if (maxRatio < minimum) {
+          issues.push({
+            code: "low_text_contrast",
+            severity: "warning",
+            nodeId: node.id,
+            ratio: Math.round(maxRatio * 100) / 100,
+            minimum,
+            message: `Text contrast ${Math.round(maxRatio * 100) / 100}:1 is below ${minimum}:1 even on the most favourable pixel under this translucent backdrop; darken or lighten the text or scrim`,
+          });
+        } else if (minRatio < minimum && !bg.fromTransparentComponent) {
+          skipped.push({
+            check: "text-contrast",
+            nodeId: node.id,
+            reason:
+              "translucent backdrop contrast depends on underlying imagery",
+          });
+        }
+      } else if (canCheck && bg.kind === "transparent" && design.component) {
+        // Reusable components often leave their root transparent so they adopt
+        // whatever surface hosts them; contrast is checked on page instances.
       } else
         skipped.push({
           check: "text-contrast",

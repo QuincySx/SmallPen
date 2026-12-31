@@ -15,7 +15,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ${{ inputs.platform == 'macOS' && 'ubuntu-24.04' || 'windows-2025' }}
+    runs-on: ubuntu-24.04
     defaults:
       run:
         shell: bash
@@ -83,15 +83,12 @@ jobs:
           overwrite: true
       - name: Archive Windows
         if: inputs.platform == 'Windows'
-        shell: pwsh
         working-directory: smallpen/apps/desktop/dist
         run: |
-          Compress-Archive -Path SmallPen-Windows-x64 -DestinationPath SmallPen-Windows-x64.zip
-          python ../../../scripts/report-size.py SmallPen-Windows-x64.zip
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $digest = (Get-FileHash SmallPen-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
-          "$digest  SmallPen-Windows-x64.zip" | Set-Content SHA256SUMS
-          $env:GITHUB_SHA | Set-Content SOURCE_COMMIT
+          zip -qry SmallPen-Windows-x64.zip SmallPen-Windows-x64
+          python3 ../../../scripts/report-size.py SmallPen-Windows-x64.zip
+          sha256sum SmallPen-Windows-x64.zip > SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: inputs.platform == 'Windows'
         with:
@@ -113,7 +110,7 @@ jobs:
           if [[ "$TARGET_PLATFORM" == "macOS" ]]; then
             node smallpen/apps/desktop/scripts/verify-macos-bundle.mjs --zip smallpen/apps/desktop/dist/SmallPen-macOS-arm64-unsigned.zip
           else
-            node smallpen/e2e/desktop-smoke.mjs --benchmark
+            node smallpen/apps/desktop/scripts/verify-windows-bundle.mjs --zip smallpen/apps/desktop/dist/SmallPen-Windows-x64.zip
           fi
       - name: Upload desktop test evidence
         if: ${{ failure() && steps.smoke.outcome == 'failure' }}

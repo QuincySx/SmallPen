@@ -103,7 +103,7 @@ export async function buildWeb({
           publishConfig: { access: "public" },
           repository: {
             type: "git",
-            url: "git+https://github.com/SmallRaw/SmallPen.git",
+            url: "git+https://github.com/QuincySx/SmallPen.git",
             directory: "smallpen/apps/web",
           },
         },

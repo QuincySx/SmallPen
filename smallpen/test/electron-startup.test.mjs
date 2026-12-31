@@ -186,15 +186,14 @@ test("desktop artifacts are uploaded before smoke tests and failures remain visi
   assert.ok(testStep > workflow.indexOf("name: SmallPen-Windows-x64-"));
   assert.match(workflow, /failure\(\) && steps\.smoke\.outcome == 'failure'/);
   assert.doesNotMatch(workflow, /continue-on-error/);
-  assert.match(
-    workflow,
-    /runs-on: \$\{\{ inputs\.platform == 'macOS' && 'ubuntu-24\.04' \|\| 'windows-2025' \}\}/,
-  );
+  assert.match(workflow, /runs-on: ubuntu-24\.04/);
+  assert.doesNotMatch(workflow, /runs-on:.*(?:macos|windows)/i);
   assert.match(workflow, /RCODESIGN_SHA256: "[a-f0-9]{64}"/);
   assert.match(workflow, /sha256sum -c -/);
   assert.match(workflow, /zip -qry SmallPen-macOS-arm64-unsigned\.zip SmallPen\.app/);
+  assert.match(workflow, /zip -qry SmallPen-Windows-x64\.zip SmallPen-Windows-x64/);
   assert.match(workflow, /verify-macos-bundle\.mjs --zip/);
-  assert.match(workflow, /desktop-smoke\.mjs/);
+  assert.match(workflow, /verify-windows-bundle\.mjs --zip/);
 });
 
 test("release artifacts expire after one day", async () => {

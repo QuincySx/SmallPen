@@ -146,7 +146,7 @@ async function prepare(version, channel) {
     if (publicNames.includes(pkg.name)) {
       pkg.repository = {
         type: "git",
-        url: "git+https://github.com/SmallRaw/SmallPen.git",
+        url: "git+https://github.com/QuincySx/SmallPen.git",
         directory: `smallpen/${paths[i]}`,
       };
     }
@@ -157,6 +157,16 @@ async function prepare(version, channel) {
   }
   lock.version = version;
   await save(join(root, "package-lock.json"), lock);
+  const skillPath = join(root, "skills/smallpen-ui-design/SKILL.md");
+  try {
+    const skill = await readFile(skillPath, "utf8");
+    const syncedSkill = skill
+      .replace(/^(  cli-version:\s*")[^"]+(")$/m, `$1${version}$2`)
+      .replace(/^(- CLI version:\s*)\S+(\.)/m, `$1${version}$2`);
+    if (syncedSkill !== skill) await writeFile(skillPath, syncedSkill, "utf8");
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
 }
 
 async function pack(dir, version, channel, commit) {

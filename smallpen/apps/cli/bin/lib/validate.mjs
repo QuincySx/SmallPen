@@ -68,6 +68,9 @@ export function issuePage(issues, args, unpaged = false) {
   return { issues: items, page, ...(paginationNote ? { paginationNote } : {}) };
 }
 
+const hasActionableIssues = (issues) =>
+  (issues ?? []).some((issue) => issue.severity !== "info");
+
 // The rendering checks (text fit, bounds, overlaps, contrast) of the
 // selected pages and components, as check --render reports them. Targets are
 // named the way view names them.
@@ -86,7 +89,7 @@ export async function renderReport(packagePath, args, { unpaged = false, resolut
   if (limits.length && !flag(args, "--full")) {
     report.issues = report.issues.filter((issue) => issue.code !== "layout_projection_partial");
     report.issueCount = (report.issueCount ?? limits.length) - limits.length;
-    if (!report.issueCount) report.visualStatus = report.coverage.complete ? "no-issues-found" : "partial";
+    if (!hasActionableIssues(report.issues)) report.visualStatus = report.coverage.complete ? "no-issues-found" : "partial";
     report.previewNote = previewNote(limits.length);
   }
   return report;
@@ -142,7 +145,7 @@ async function validateWholePackage(packagePath, args, workspace, resolution, { 
     ...workspaceRevisions(product, workspace.foundation, workspace.libraries),
     status: outcome.interrupted ? "interrupted" : outcome.results.some(result => result.error) ? "partial" : unreadable ? "invalid" : "valid",
     dataStatus: unreadable ? "invalid" : "valid",
-    visualStatus: !targets.length ? "not-checked" : design.length ? "issues" : complete ? "no-issues-found" : "partial",
+    visualStatus: !targets.length ? "not-checked" : hasActionableIssues(design) ? "issues" : complete ? "no-issues-found" : "partial",
     issueCount: design.length,
     ...issuePage(design, args, unpaged),
     ...(limits.length
@@ -448,6 +451,7 @@ export async function validateCommand(packagePath, args, { named = false, target
     skippedCount: visual.coverage.skipped.length,
     skipped: unpaged ? visual.coverage.skipped : visual.coverage.skipped.slice(0, 10),
   };
+  const actionable = hasActionableIssues(visual.issues);
   visual = { ...visual, ...issuePage(visual.issues, args, unpaged) };
   return {
     foundationRevision: resolution.workspace.foundation?.revision,
@@ -455,7 +459,7 @@ export async function validateCommand(packagePath, args, { named = false, target
     revision: resolution.workspace.product.revision,
     status: "valid",
     dataStatus: "valid",
-    visualStatus: visual.issueCount ? "issues" : visual.coverage.complete ? "no-issues-found" : "partial",
+    visualStatus: actionable ? "issues" : visual.coverage.complete ? "no-issues-found" : "partial",
     interactionStatus: visual.interactionStatus ?? "not-checked",
     ...visual,
     warnings: [

@@ -14,6 +14,7 @@ import {
   gridItem,
   itemFields,
   layoutFields,
+  mergePartialRadius,
   readClasses,
   textStyleOf,
   valueOf,
@@ -211,7 +212,10 @@ function sizingOf(spec, axis, info, ctx, element) {
   }
   if (spec.mode === "fill") {
     if (!info.parentFlex) {
-      ctx.issue("layout_not_in_app", `${label}-full fills a flex parent or a grid cell; this parent has neither flex nor grid`, element.offset);
+      const hint = info.isComponentRoot
+        ? `${label}-full fills a flex parent or a grid cell; give a component root a default preview size like ${label}-[280px] (no one-off size Token needed) and apply ${label}-full on <sp-use> in pages`
+        : `${label}-full fills a flex parent or a grid cell; this parent has neither flex nor grid`;
+      ctx.issue("layout_not_in_app", hint, element.offset);
       return { mode: "fix", value: 0 };
     }
     return { mode: "fill" };
@@ -423,6 +427,7 @@ export function decodeElement(element, ctx, parent, path, name) {
     type,
     isRoot,
     isPageRoot: isRoot && ctx.kind === "page",
+    isComponentRoot: isRoot && ctx.kind === "component",
     rootSize: ctx.rootSize,
     parentFlex: inLayout,
     canHug,
@@ -462,7 +467,7 @@ export function decodeElement(element, ctx, parent, path, name) {
     } else if (state[start] !== undefined && state[axis] !== undefined) {
       ctx.issue("conflicting_classes", `${axis === "width" ? "left" : "top"}, ${end} and ${label}-* together: CSS drops ${end}; leave out ${label}-* to stretch with the parent, or drop ${end}`, element.offset);
     } else {
-      anchor[axis] = { mode: state[start] !== undefined ? "both" : "end", start: state[start]?.value ?? 0, end: state[end].value };
+      anchor[axis] = { mode: state[start] !== undefined ? "both" : "end", start: resolveOffset(state[start], ctx), end: resolveOffset(state[end], ctx) };
       if (state[start] !== undefined) state[axis] = { value: 0, literal: true };
     }
   }
@@ -513,8 +518,8 @@ export function decodeElement(element, ctx, parent, path, name) {
   node.width = width.value ?? 0;
   node.height = height.value ?? 0;
   const placed = isRoot ? false : !inLayout || state.absolute;
-  node.x = placed ? (state.x?.value ?? 0) : 0;
-  node.y = placed ? (state.y?.value ?? 0) : 0;
+  node.x = placed ? resolveOffset(state.x, ctx) : 0;
+  node.y = placed ? resolveOffset(state.y, ctx) : 0;
   if (!placed && !isRoot && (state.x || state.y)) {
     ctx.issue("layout_not_in_app", "left/top place children of a container without flex or grid, or absolute children", element.offset);
   }
@@ -546,6 +551,7 @@ export function decodeElement(element, ctx, parent, path, name) {
         if (root.tokenBindings?.[axis]) bindings[axis] = root.tokenBindings[axis];
       }
       ctx.sizing.set(id, modes);
+      mergePartialRadius(node, bindings, state, root);
     }
   }
 
@@ -767,22 +773,255 @@ function textBlocksOf(runs, ctx, node) {
   return filtered;
 }
 
+function normalizeSubpathStart(d, index) {
+  const trimmed = d.trim();
+  if (index === 0 || !trimmed.startsWith("m")) return trimmed;
+  // An initial lowercase `m` in SVG starts at (0,0) like `M`, while any
+  // subsequent implicit coordinate pairs act as relative `l`.
+  const numberPattern = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/;
+  let cursor = 1;
+  const skip = () => {
+    while (cursor < trimmed.length && /[\s,]/.test(trimmed[cursor])) cursor += 1;
+  };
+  const read = () => {
+    skip();
+    const match = numberPattern.exec(trimmed.slice(cursor));
+    if (!match) return undefined;
+    cursor += match[0].length;
+    return match[0];
+  };
+  const x = read();
+  const y = read();
+  if (x === undefined || y === undefined) return trimmed;
+  skip();
+  const rest = trimmed.slice(cursor);
+  if (!rest || /^[a-z]/i.test(rest)) return `M${x} ${y}${rest ? ` ${rest}` : ""}`;
+  return `M${x} ${y} l${rest}`;
+}
+
+function resolveOffset(spec, ctx) {
+  if (!spec) return 0;
+  if (spec.token) ctx.tokenRef?.(spec.token);
+  const value = valueOf(spec, ctx)?.value ?? 0;
+  const signed = spec.negate ? -value : value;
+  return signed === 0 ? 0 : signed;
+}
+
+function parseViewBox(text) {
+  if (typeof text !== "string") return undefined;
+  const parts = text.trim().split(/[\s,]+/).filter(Boolean);
+  if (parts.length !== 4) return undefined;
+  const values = parts.map(Number);
+  if (values.some((value) => !Number.isFinite(value))) return undefined;
+  const [minX, minY, width, height] = values;
+  if (width <= 0 || height <= 0) return undefined;
+  return { minX, minY, width, height };
+}
+
+function formatSvgNumber(value) {
+  const rounded = Math.round(value * 10000) / 10000;
+  return Object.is(rounded, -0) || rounded === 0 ? "0" : String(rounded);
+}
+
+// Maps SVG path coordinates from viewBox space into [0..width, 0..height]
+// using uniform xMidYMid meet scaling.
+function transformSvgPath(d, scale, tx, ty) {
+  let index = 0;
+  const length = d.length;
+  const skipSep = () => {
+    while (index < length && /[\s,]/.test(d[index])) index += 1;
+  };
+  const readNumber = () => {
+    skipSep();
+    const slice = d.slice(index);
+    const match = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(slice);
+    if (!match) return undefined;
+    index += match[0].length;
+    return Number(match[0]);
+  };
+  const readFlag = () => {
+    skipSep();
+    const ch = d[index];
+    if (ch !== "0" && ch !== "1") return undefined;
+    index += 1;
+    return ch;
+  };
+  const xAbs = (value) => formatSvgNumber(value * scale + tx);
+  const yAbs = (value) => formatSvgNumber(value * scale + ty);
+  const delta = (value) => formatSvgNumber(value * scale);
+  const out = [];
+  let command;
+  let firstMove = true;
+  while (index < length) {
+    skipSep();
+    if (index >= length) break;
+    const ch = d[index];
+    if (/[A-Za-z]/.test(ch)) {
+      command = ch;
+      index += 1;
+    } else if (!command) {
+      return d;
+    }
+    if (command === "Z" || command === "z") {
+      out.push(command);
+      command = undefined;
+      firstMove = false;
+      continue;
+    }
+    let op = command;
+    if (op === "m" && firstMove) {
+      // An initial lowercase `m` starts at absolute coordinates; implicit
+      // trailing pairs are relative `l`.
+      const x = readNumber();
+      const y = readNumber();
+      if (x === undefined || y === undefined) return d;
+      out.push(`M${xAbs(x)} ${yAbs(y)}`);
+      command = "l";
+      firstMove = false;
+      continue;
+    }
+    firstMove = false;
+    switch (op) {
+      case "M":
+      case "L":
+      case "T": {
+        const x = readNumber();
+        const y = readNumber();
+        if (x === undefined || y === undefined) return d;
+        out.push(`${op}${xAbs(x)} ${yAbs(y)}`);
+        if (op === "M") command = "L";
+        break;
+      }
+      case "m":
+      case "l":
+      case "t": {
+        const dx = readNumber();
+        const dy = readNumber();
+        if (dx === undefined || dy === undefined) return d;
+        out.push(`${op}${delta(dx)} ${delta(dy)}`);
+        if (op === "m") command = "l";
+        break;
+      }
+      case "H": {
+        const x = readNumber();
+        if (x === undefined) return d;
+        out.push(`H${xAbs(x)}`);
+        break;
+      }
+      case "h": {
+        const dx = readNumber();
+        if (dx === undefined) return d;
+        out.push(`h${delta(dx)}`);
+        break;
+      }
+      case "V": {
+        const y = readNumber();
+        if (y === undefined) return d;
+        out.push(`V${yAbs(y)}`);
+        break;
+      }
+      case "v": {
+        const dy = readNumber();
+        if (dy === undefined) return d;
+        out.push(`v${delta(dy)}`);
+        break;
+      }
+      case "C": {
+        const nums = [readNumber(), readNumber(), readNumber(), readNumber(), readNumber(), readNumber()];
+        if (nums.some((value) => value === undefined)) return d;
+        out.push(`C${xAbs(nums[0])} ${yAbs(nums[1])} ${xAbs(nums[2])} ${yAbs(nums[3])} ${xAbs(nums[4])} ${yAbs(nums[5])}`);
+        break;
+      }
+      case "c": {
+        const nums = [readNumber(), readNumber(), readNumber(), readNumber(), readNumber(), readNumber()];
+        if (nums.some((value) => value === undefined)) return d;
+        out.push(`c${nums.map(delta).join(" ")}`);
+        break;
+      }
+      case "S":
+      case "Q": {
+        const nums = [readNumber(), readNumber(), readNumber(), readNumber()];
+        if (nums.some((value) => value === undefined)) return d;
+        out.push(`${op}${xAbs(nums[0])} ${yAbs(nums[1])} ${xAbs(nums[2])} ${yAbs(nums[3])}`);
+        break;
+      }
+      case "s":
+      case "q": {
+        const nums = [readNumber(), readNumber(), readNumber(), readNumber()];
+        if (nums.some((value) => value === undefined)) return d;
+        out.push(`${op}${nums.map(delta).join(" ")}`);
+        break;
+      }
+      case "A":
+      case "a": {
+        const rx = readNumber();
+        const ry = readNumber();
+        const rot = readNumber();
+        const largeArc = readFlag();
+        const sweep = readFlag();
+        const x = readNumber();
+        const y = readNumber();
+        if ([rx, ry, rot, largeArc, sweep, x, y].some((value) => value === undefined)) return d;
+        const endX = op === "A" ? xAbs(x) : delta(x);
+        const endY = op === "A" ? yAbs(y) : delta(y);
+        out.push(`${op}${delta(rx)} ${delta(ry)} ${formatSvgNumber(rot)} ${largeArc} ${sweep} ${endX} ${endY}`);
+        break;
+      }
+      default:
+        return d;
+    }
+  }
+  return out.join(" ");
+}
+
+function applyViewBox(pathData, viewBox, targetWidth, targetHeight) {
+  if (!pathData || !viewBox || !(targetWidth > 0) || !(targetHeight > 0)) return pathData;
+  const scale = Math.min(targetWidth / viewBox.width, targetHeight / viewBox.height);
+  const tx = (targetWidth - viewBox.width * scale) / 2 - viewBox.minX * scale;
+  const ty = (targetHeight - viewBox.height * scale) / 2 - viewBox.minY * scale;
+  if (Math.abs(scale - 1) < 1e-9 && Math.abs(tx) < 1e-9 && Math.abs(ty) < 1e-9) return pathData;
+  return transformSvgPath(pathData, scale, tx, ty);
+}
+
 function decodePath(element, node, ctx) {
-  const paths = element.children.filter((child) => child.type === "element");
-  if (paths.length !== 1 || paths[0].tag !== "path") {
-    ctx.issue("invalid_path", "<svg> holds exactly one <path>", element.offset);
+  const override = ctx.svgOverrides?.get(element);
+  const source = override && override.children.some((child) => child.type === "element") ? override : element;
+  const paths = source.children.filter((child) => child.type === "element");
+  if (paths.length === 0 || paths.some((child) => child.tag !== "path")) {
+    ctx.issue("invalid_path", "<svg> holds one or more <path> elements", source.offset);
     return;
   }
-  checkAttributes(paths[0], ctx);
-  const d = attributeValue(paths[0], "d");
-  if (!d) {
-    ctx.issue("invalid_path", "<path> needs d", paths[0].offset);
-    return;
+  const parts = [];
+  let fillRule;
+  for (let index = 0; index < paths.length; index += 1) {
+    const path = paths[index];
+    checkAttributes(path, ctx);
+    const d = attributeValue(path, "d");
+    if (!d) {
+      ctx.issue("invalid_path", "<path> needs d", path.offset);
+      return;
+    }
+    parts.push(normalizeSubpathStart(d, index));
+    const rule = attributeValue(path, "fill-rule");
+    if (rule === "evenodd" || rule === "nonzero") {
+      if (fillRule === undefined) fillRule = rule;
+    } else if (rule !== undefined) {
+      ctx.issue("invalid_fill_rule", "fill-rule takes evenodd or nonzero", path.offset);
+    }
   }
-  node.pathData = d;
-  const rule = attributeValue(paths[0], "fill-rule");
-  if (rule === "evenodd" || rule === "nonzero") node.fillRule = rule;
-  else if (rule !== undefined) ctx.issue("invalid_fill_rule", "fill-rule takes evenodd or nonzero", paths[0].offset);
+  node.pathData = parts.join(" ");
+  if (fillRule) node.fillRule = fillRule;
+  const viewBoxAttr = (override && attributeValue(override, "viewbox")) ?? attributeValue(element, "viewbox");
+  if (viewBoxAttr !== undefined) {
+    const viewBox = parseViewBox(viewBoxAttr);
+    if (!viewBox) {
+      ctx.issue("invalid_viewbox", 'viewBox expects four numbers "minX minY width height" with positive width and height', source.offset);
+    } else if (node.width > 0 && node.height > 0) {
+      node.pathData = applyViewBox(node.pathData, viewBox, node.width, node.height);
+    } else {
+      node._pendingViewBox = viewBox;
+    }
+  }
 }
 
 // Seed sizes for everything layout derives. Text uses a rough per-glyph
@@ -917,8 +1156,12 @@ export function seedGeometry(nodes, rootId, sizing, instanceSize) {
       }
     }
   }
-  // CSS gradient angles and corners, now that every box has its size.
+  // SVG viewBox mapping and CSS gradient points, now that every box has its size.
   for (const node of Object.values(nodes)) {
+    if (node._pendingViewBox) {
+      node.pathData = applyViewBox(node.pathData, node._pendingViewBox, node.width ?? 0, node.height ?? 0);
+      delete node._pendingViewBox;
+    }
     for (const paint of node.fills ?? []) {
       if (!paint?.cssDirection) continue;
       Object.assign(paint, cssGradientPoints(paint.cssDirection, node.width ?? 0, node.height ?? 0));

@@ -292,7 +292,16 @@ test("CI publishes the committed version after package verification", async () =
   assert.match(workflow, /release\.mjs info/);
   assert.match(workflow, /workflow_dispatch: \{\}/);
   assert.doesNotMatch(workflow, /inputs[.:]/);
-  assert.match(workflow, /publish:[\s\S]*needs: cli\n/);
+  assert.match(workflow, /tags:\s*\n\s*- "v\*"/);
+  assert.match(workflow, /publish:[\s\S]*needs: \[frontend, cli\]\n/);
+  const tagGate =
+    /if: github\.event_name == 'push' && github\.ref == format\('refs\/tags\/v\{0\}', needs\.frontend\.outputs\.version\)/;
+  const publishJob = workflow.split("\n  publish:\n")[1].split("\n  release:\n")[0];
+  const releaseJob = workflow.split("\n  release:\n")[1].split("\n  cleanup:\n")[0];
+  assert.match(publishJob, tagGate);
+  assert.match(releaseJob, tagGate);
+  assert.doesNotMatch(publishJob, /refs\/heads\/develop/);
+  assert.doesNotMatch(releaseJob, /refs\/heads\/develop/);
 });
 
 test("the release smoke renders text and a WebP image with the CLI", async (t) => {
@@ -324,7 +333,10 @@ test("GitHub releases pin the tested commit and protect existing versions", asyn
   );
   const job = workflow.split("\n  release:\n")[1].split("\n  cleanup:")[0];
   assert.match(job, /needs: \[frontend, cli, render-parity\]/);
-  assert.match(workflow, /cleanup:[\s\S]*needs: \[release, publish, desktop\]/);
+  assert.match(workflow, /cleanup:[\s\S]*needs: \[render-parity, release, publish, desktop\]/);
+  assert.match(workflow, /cleanup:[\s\S]*!contains\(needs\.\*\.result, 'failure'\)/);
+  assert.match(workflow, /SmallPen-render-parity-/);
+  assert.match(workflow, /SmallPen-Desktop-test-/);
   assert.match(workflow, /uses: \.\/\.github\/workflows\/smallpen-desktop.yml/);
   assert.match(workflow, /platform: \[macOS, Windows\]/);
   assert.match(workflow, /publish: .*needs.release.result == 'success'/);
@@ -332,6 +344,10 @@ test("GitHub releases pin the tested commit and protect existing versions", asyn
     new URL("../../.github/workflows/smallpen-desktop.yml", import.meta.url),
     "utf8",
   );
+  assert.match(desktop, /runs-on: ubuntu-24\.04/);
+  assert.doesNotMatch(desktop, /runs-on:.*(?:macos|windows)/i);
+  assert.match(desktop, /verify-macos-bundle\.mjs/);
+  assert.match(desktop, /verify-windows-bundle\.mjs/);
   assert.match(desktop, /attach:\s+needs: build\s+if: inputs.publish/);
   const script = job.split("run: |\n").at(-1);
   function run(channel, existing = "", commit = "abc123") {

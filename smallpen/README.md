@@ -270,7 +270,7 @@ The five public package names are `@smallpen/core`, `@smallpen/local-package`,
 `@smallpen/cli`, `smallpen`, and `@smallpen/web`. Configure a GitHub Actions trusted publisher
 in **each package's npm settings**:
 
-- Organization/user: `SmallRaw`
+- Organization/user: `QuincySx`
 - Repository: `SmallPen`
 - Workflow filename: `smallpen.yml`
 - Environment: `npm`
@@ -281,9 +281,7 @@ and permitted release branches there. The publication job uses OIDC and
 that does not exist on npm yet, bootstrap its first publication under your
 own npm account before configuring its trusted publisher.
 
-For publication, start **CI** with **Run workflow**. It publishes
-the exact tested tarballs in dependency order. Stable versions use `latest`;
-prerelease versions must match `alpha`, `beta` or `rc`.
+For publication, push a matching version tag (`git tag v<version> && git push origin v<version>`). Ordinary branch pushes, PRs and manual **Run workflow** dispatches run full verification without publishing npm packages or creating a GitHub Release. Stable versions use `latest`; prerelease versions must match `alpha`, `beta` or `rc`.
 
 ```sh
 # The stable version (latest tag):

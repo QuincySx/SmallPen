@@ -46,31 +46,57 @@ function applySlot(state, slot, payload, record) {
       set(state.radius, "topLeft", "topRight", "bottomRight", "bottomLeft");
       state.radius.uniform = true;
       break;
+    case "radiusTop": set(state.radius, "topLeft", "topRight"); state.radius.uniform = false; break;
+    case "radiusRight": set(state.radius, "topRight", "bottomRight"); state.radius.uniform = false; break;
+    case "radiusBottom": set(state.radius, "bottomLeft", "bottomRight"); state.radius.uniform = false; break;
+    case "radiusLeft": set(state.radius, "topLeft", "bottomLeft"); state.radius.uniform = false; break;
     case "radiusTopLeft": set(state.radius, "topLeft"); state.radius.uniform = false; break;
     case "radiusTopRight": set(state.radius, "topRight"); state.radius.uniform = false; break;
     case "radiusBottomRight": set(state.radius, "bottomRight"); state.radius.uniform = false; break;
     case "radiusBottomLeft": set(state.radius, "bottomLeft"); state.radius.uniform = false; break;
+    case "fill":
+      delete state.svgFill;
+      set(state, "fill");
+      break;
+    case "svgFill":
+      delete state.fill;
+      set(state, "svgFill");
+      break;
     case "svgStroke":
-      set(state, payload.tokenType === "color" || payload.color ? "svgStrokeColor" : "svgStrokeWidth");
+      if (payload.tokenType === "color" || payload.color) {
+        delete state.strokeColor;
+        set(state, "svgStrokeColor");
+      } else {
+        delete state.strokeWidth;
+        set(state, "svgStrokeWidth");
+      }
       break;
     case "border":
       if (payload.strokes) {
         // A stroke list states every stroke; it replaces the single-stroke classes.
         if (state.strokeSides) record(state.strokeSides, Object.keys(state.strokeSides), "clear");
-        for (const key of ["strokeColor", "strokeWidth", "strokeStyle", "strokeAlignment", "strokeSides", "strokeNone"]) delete state[key];
+        for (const key of ["strokeColor", "strokeWidth", "svgStrokeColor", "svgStrokeWidth", "strokeStyle", "strokeAlignment", "strokeSides", "strokeNone"]) delete state[key];
         state.strokeList = payload.strokes;
         record(state, ["strokeColor", "strokeWidth"]);
         break;
       }
-      setStroke(state, payload.tokenType === "color" || payload.color ? "strokeColor" : "strokeWidth");
+      if (payload.tokenType === "color" || payload.color) {
+        delete state.svgStrokeColor;
+        setStroke(state, "strokeColor");
+      } else {
+        delete state.svgStrokeWidth;
+        setStroke(state, "strokeWidth");
+      }
       break;
     case "stroke":
       state.strokeNone = payload === null;
       if (payload === null) {
         if (state.strokeSides) record(state.strokeSides, Object.keys(state.strokeSides), "clear");
-        record(state, ["strokeColor", "strokeWidth"], "clear");
+        record(state, ["strokeColor", "strokeWidth", "svgStrokeColor", "svgStrokeWidth"], "clear");
         delete state.strokeColor;
         delete state.strokeWidth;
+        delete state.svgStrokeColor;
+        delete state.svgStrokeWidth;
         delete state.strokeList;
       }
       break;
@@ -220,17 +246,19 @@ function paint(payload, ctx, bindingField, bindings) {
 }
 
 // Visual fields shared by every node type. Returns { fields, bindings }.
-export function visualFields(type, state, ctx) {
+export function visualFields(type, state, ctx, { partial = false } = {}) {
   const fields = {};
   const bindings = {};
   const isText = type === "TEXT";
 
   if (type === "PATH") {
+    const hasFill = state.svgFill !== undefined || state.fill !== undefined;
+    const fill = state.svgFill !== undefined ? state.svgFill : state.fill;
     state = {
       ...state,
-      fill: state.svgFill ?? state.fill ?? null,
-      strokeColor: state.svgStrokeColor ?? state.strokeColor,
-      strokeWidth: state.svgStrokeWidth ?? state.strokeWidth,
+      fill: hasFill ? fill : (partial ? undefined : null),
+      strokeColor: state.svgStrokeColor !== undefined ? state.svgStrokeColor : state.strokeColor,
+      strokeWidth: state.svgStrokeWidth !== undefined ? state.svgStrokeWidth : state.strokeWidth,
       strokeAlignment: state.strokeAlignment ?? "center",
     };
   }
@@ -303,7 +331,8 @@ export function visualFields(type, state, ctx) {
   if (corners.some((corner) => state.radius[corner])) {
     const bindingNames = { topLeft: "radiusTopLeft", topRight: "radiusTopRight", bottomRight: "radiusBottomRight", bottomLeft: "radiusBottomLeft" };
     const values = corners.map((corner) => valueOf(state.radius[corner], ctx) ?? { value: 0 });
-    const same = corners.every((corner) => state.radius[corner] === state.radius.topLeft);
+    const sameCorner = (a, b) => a && b && (a.token ? a.token === b.token : !b.token && a.value === b.value);
+    const same = corners.every((corner) => sameCorner(state.radius[corner], state.radius.topLeft));
     if (same && state.radius.topLeft) {
       const resolved = valueOf(state.radius.topLeft, ctx, "cornerRadius");
       fields.cornerRadius = resolved.value;
@@ -494,4 +523,27 @@ export function gridItem(state) {
     alignSelf: state.alignSelf,
     justifySelf: state.justifySelf,
   };
+}
+
+// Preserves untouched corners and bindings from a component source when an
+// instance or part overrides only a subset of corners (e.g. rounded-b-*).
+export function mergePartialRadius(fields, bindings, state, base) {
+  if (!base || base.cornerRadius === undefined) return;
+  const corners = ["topLeft", "topRight", "bottomRight", "bottomLeft"];
+  if (!corners.some((corner) => state.radius[corner]) || corners.every((corner) => state.radius[corner])) return;
+  const bindingNames = { topLeft: "radiusTopLeft", topRight: "radiusTopRight", bottomRight: "radiusBottomRight", bottomLeft: "radiusBottomLeft" };
+  const baseValues = Array.isArray(base.cornerRadius)
+    ? base.cornerRadius
+    : [base.cornerRadius, base.cornerRadius, base.cornerRadius, base.cornerRadius];
+  const merged = Array.isArray(fields.cornerRadius)
+    ? [...fields.cornerRadius]
+    : [fields.cornerRadius ?? 0, fields.cornerRadius ?? 0, fields.cornerRadius ?? 0, fields.cornerRadius ?? 0];
+  for (let index = 0; index < corners.length; index += 1) {
+    const corner = corners[index];
+    if (state.radius[corner]) continue;
+    merged[index] = baseValues[index] ?? 0;
+    const inherited = base.tokenBindings?.[bindingNames[corner]] ?? base.tokenBindings?.cornerRadius;
+    if (inherited) bindings[bindingNames[corner]] = inherited;
+  }
+  fields.cornerRadius = merged;
 }

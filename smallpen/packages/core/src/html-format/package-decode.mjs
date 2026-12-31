@@ -5,7 +5,7 @@ import { unquoteCss } from "./css-parse.mjs";
 import { createIdResolver, uuidFromKey } from "./ids.mjs";
 import { bindTextToken, decodeElement, elementType, readText, seedGeometry, TRIGGER_ATTRIBUTES } from "./node-decode.mjs";
 import { parseInteraction, TRIGGERS } from "./interactions.mjs";
-import { createState, readClasses, textStyleOf, valueOf, visualFields } from "./style-slots.mjs";
+import { createState, mergePartialRadius, readClasses, textStyleOf, valueOf, visualFields } from "./style-slots.mjs";
 import { decodeTokensCss, resolveTokenValue } from "./tokens-codec.mjs";
 import { suggestion, tokensWithValue } from "./vocabulary.mjs";
 import { ASSETS_ENTRY, FONT_EXTENSIONS, OVERRIDABLE, OVERRIDE_SLOTS, PAGE_PATH, PLATFORM_ORDER, PLATFORM_SIZES, RAW_REPEAT, TOKENS_ENTRY, asBytes, asText, combinations, parseProps, parseSelection, rawKind } from "./package-decode/props.mjs";
@@ -234,6 +234,9 @@ export async function decodePackageFiles(files, options = {}) {
     if (media) {
       const info = options.inspectMedia ? await options.inspectMedia(bytes, path) : undefined;
       if (info) Object.assign(facts, { mimeType: info.mimeType, width: info.width, height: info.height });
+    } else if (options.inspectFont) {
+      const fontError = await options.inspectFont(bytes, path);
+      if (fontError) facts.fontError = fontError;
     }
     blobs.set(`blobs/${facts.sha256}`, bytes);
     blobPaths.set(`blobs/${facts.sha256}`, path);
@@ -269,7 +272,7 @@ export async function decodePackageFiles(files, options = {}) {
   const fontFamilies = new Map();
   for (const face of decodedTokens.fonts) {
     const family = unquoteCss(face["font-family"]?.value ?? "") ?? face["font-family"]?.value;
-    const srcMatch = /^url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)$/.exec(face.src?.value ?? "");
+    const srcMatch = /^url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)(?:\s+format\(\s*(?:"[^"]+"|'[^']+'|[^)\s]+)\s*\))?$/i.exec(face.src?.value ?? "");
     const src = srcMatch && (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3]);
     const weight = Number(face["font-weight"]?.value ?? 400);
     const style = face["font-style"]?.value ?? "normal";
@@ -296,6 +299,10 @@ export async function decodePackageFiles(files, options = {}) {
       continue;
     }
     const facts = await assetFacts(path, false);
+    if (facts.fontError) {
+      report(TOKENS_ENTRY, "unsupported_font_file", `${src}: ${facts.fontError}. Use a standard TTF, OTF or WOFF font with a format 4 or 12 Unicode cmap table`, face.src?.offset ?? face.offset);
+      continue;
+    }
     const { sha256 } = facts;
     if (!fontFamilies.has(family)) {
       fontFamilies.set(family, { family, id: idFor("font", `font\0${family}`, family), variants: [] });
@@ -586,6 +593,7 @@ export async function decodePackageFiles(files, options = {}) {
       const selected = new Map(component.axes.map((axis, index) => [axis.name.toLowerCase(), combo[index]]));
       const extraClasses = new Map();
       const textOverrides = new Map();
+      const svgOverrides = new Map();
       const restatedCopies = new Map();
       const changed = [];
       for (const { rule, when } of ruleSpecs) {
@@ -596,9 +604,9 @@ export async function decodePackageFiles(files, options = {}) {
           list.push({ value: classAttr.value, offset: classAttr.valueOffset });
           extraClasses.set(component.base, list);
         }
-        matchOverrides(rule, component.base, component.file, extraClasses, textOverrides, restatedCopies, changed);
+        matchOverrides(rule, component.base, component.file, extraClasses, textOverrides, svgOverrides, restatedCopies, changed);
       }
-      const ctx = makeContext(component.file, "component", `cmp\0${component.name}`, { extraClasses, textOverrides, restatedCopies, rootSize: { width: 0, height: 0 }, elementIds: new Map() });
+      const ctx = makeContext(component.file, "component", `cmp\0${component.name}`, { extraClasses, textOverrides, svgOverrides, restatedCopies, rootSize: { width: 0, height: 0 }, elementIds: new Map() });
       const rootId = decodeElement(component.base, ctx, undefined, [], component.name);
       if (!rootId) continue;
       const parents = new Map();
@@ -635,7 +643,7 @@ export async function decodePackageFiles(files, options = {}) {
   // Component bodies are hoisted functions above; seed them now that every
   // component exists.
 
-  function matchOverrides(ruleElement, baseElement, file, extraClasses, textOverrides, restatedCopies, changed) {
+  function matchOverrides(ruleElement, baseElement, file, extraClasses, textOverrides, svgOverrides, restatedCopies, changed) {
     for (const child of elementChildren(ruleElement)) {
       const name = attributeValue(child, "data-name");
       if (!name) {
@@ -658,14 +666,22 @@ export async function decodePackageFiles(files, options = {}) {
       }
       // A part in a rule changes classes, a text's words or string Token,
       // and a copy's props; anything else would be dropped, so it is named.
-      const allowed = new Set(["data-name", "class", ...(child.tag === "p" ? ["data-text"] : []), ...(child.tag === "sp-use" ? ["props", "component"] : [])]);
+      const allowed = new Set([
+        "data-name",
+        "class",
+        ...(child.tag === "p" ? ["data-text"] : []),
+        ...(child.tag === "svg" ? ["viewbox"] : []),
+        ...(child.tag === "sp-use" ? ["props", "component"] : []),
+      ]);
       for (const attr of child.attrs) {
         if (allowed.has(attr.name)) continue;
         const fix = attr.name === "data-visible"
           ? "hide or show the part with hidden / shown in the variant's class"
           : attr.name === "data-text"
             ? "data-text goes on a <p>"
-            : `put ${attr.name} on the shared element; it is the same in every variant`;
+            : attr.name === "src"
+              ? "use a <div> with bg-[url(...)] so variants and copies can swap images via class"
+              : `put ${attr.name} on the shared element; it is the same in every variant`;
         report(file, "override_not_allowed", `A variant cannot change ${attr.name} of ${name}; ${fix}`, attr.offset);
       }
       // A rule that finds a text by its words breaks when the words change.
@@ -680,7 +696,8 @@ export async function decodePackageFiles(files, options = {}) {
       }
       // What a rule changes besides showing or hiding the part.
       const changes = (classAttr?.value ?? "").split(/\s+/).some((name) => name && name !== "hidden" && name !== "shown") ||
-        (child.tag === "p" && (attributeValue(child, "data-text") !== undefined || elementChildren(child).length > 0 || child.children.some((node) => node.type === "text" && node.text.trim())));
+        (child.tag === "p" && (attributeValue(child, "data-text") !== undefined || elementChildren(child).length > 0 || child.children.some((node) => node.type === "text" && node.text.trim()))) ||
+        (child.tag === "svg" && elementChildren(child).length > 0);
       if (changes && child.tag !== "sp-use") changed?.push({ child, target });
       if (child.tag === "p") {
         // Words or a string Token for these variants; either replaces the
@@ -689,6 +706,16 @@ export async function decodePackageFiles(files, options = {}) {
         const tokenText = attributeValue(child, "data-text");
         if (tokenText !== undefined || text.text) textOverrides.set(target, { ...text, element: child });
         if (tokenText !== undefined && target.tag === "p") continue;
+      }
+      if (child.tag === "svg") {
+        if (target.tag !== "svg") {
+          report(file, "unknown_part", `${name} is not an <svg>`, child.offset);
+          continue;
+        }
+        if (elementChildren(child).length > 0 || attributeValue(child, "viewbox") !== undefined) {
+          svgOverrides.set(target, child);
+        }
+        continue;
       }
       // A copy restated in a rule: its props and part overrides replace the
       // shared element's for these variants.
@@ -704,7 +731,7 @@ export async function decodePackageFiles(files, options = {}) {
         restatedCopies?.set(target, child);
         continue;
       }
-      matchOverrides(child, target, file, extraClasses, textOverrides, restatedCopies, changed);
+      matchOverrides(child, target, file, extraClasses, textOverrides, svgOverrides, restatedCopies, changed);
     }
   }
 
@@ -803,10 +830,14 @@ export async function decodePackageFiles(files, options = {}) {
           collectInstanceOverrides(child, nestedSource.variant.rootId, nestedSource.variant.nodes, nested, overrides, `${key}__`, ctx, copyPath, nestedSource.ctx.namedByText);
         }
       }
+      if (attributeValue(child, "src") !== undefined) {
+        ctx.issue("override_not_allowed", "A copy cannot override src on <img>; use a <div> with bg-[url(...)] so copies can swap images via class", child.offset);
+      }
       const classAttr = child.attrs.find((attr) => attr.name === "class");
       const state = readClasses(createState(), classAttr ? [{ value: classAttr.value, offset: classAttr.valueOffset }] : [], tokenTable, (code, message, offset = child.offset, details) => ctx.issue(code, message, offset, details));
       ctx.currentElement = child;
-      const { fields, bindings } = visualFields(part.type, state, ctx);
+      const { fields, bindings } = visualFields(part.type, state, ctx, { partial: true });
+      mergePartialRadius(fields, bindings, state, part);
       const tokenText = part.type === "TEXT" ? attributeValue(child, "data-text") : undefined;
       const boundParagraph = child.tag === "p" && tokenText !== undefined;
       if (part.type === "TEXT") {
@@ -860,6 +891,10 @@ export async function decodePackageFiles(files, options = {}) {
         if (OVERRIDABLE.has(field)) overrides[`${key}:${field}`] = value;
       }
       if (Object.keys(bindings).length) overrides[`${key}:tokenBindings`] = bindings;
+      if (part.type === "PATH" && elementChildren(child).length) {
+        ctx.issue("override_not_allowed", "A copy cannot replace <path> inside <svg>; define glyph variants on an Icon component and switch them with props", child.offset);
+        continue;
+      }
       if (!nestedCopy && !boundParagraph && elementChildren(child).length) {
         collectInstanceOverrides(child, partId, sourceNodes, component, overrides, prefix, ctx, copyPath, namedByText);
       }

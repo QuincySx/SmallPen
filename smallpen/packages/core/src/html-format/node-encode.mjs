@@ -329,15 +329,7 @@ export function visualClasses(writer, node, type, path, options = {}, ctx = writ
     } else {
       const paint = solidPaint(node.fills, path, "fill");
       if (!writer.token("fill", "fill") && paint) writer.add(`fill-[${colorLiteral(paint)}]`);
-    }
-    const stroke = node.strokes?.length > 1 ? undefined : solidPaint(node.strokes, path, "stroke");
-    if (stroke) {
-      if (!writer.token("stroke", "stroke")) writer.add(`stroke-[${colorLiteral(stroke)}]`);
-      if (!writer.token("border", "strokeWidth") && (stroke.width ?? 1) !== 1) writer.add(`stroke-${px(stroke.width)}`);
-      if (stroke.style && stroke.style !== "solid") writer.add(`border-${stroke.style}`);
-      if (stroke.alignment === "inner") writer.add("border-inside");
-      else if (stroke.alignment === "outer") writer.add("border-outside");
-      if (stroke.hidden === true) writer.add("stroke-hidden");
+      else if (options.explicitNone && Array.isArray(node.fills) && node.fills.length === 0) writer.add("fill-none");
     }
   } else {
     fillClasses(writer, node, ctx, path);
@@ -346,7 +338,19 @@ export function visualClasses(writer, node, type, path, options = {}, ctx = writ
   writer.group = "stroke";
   if (Array.isArray(node.strokes) && node.strokes.length > 1) {
     strokeListClass(writer, node.strokes, path);
-  } else if (type !== "PATH") {
+  } else if (type === "PATH") {
+    const stroke = solidPaint(node.strokes, path, "stroke");
+    if (stroke) {
+      if (!writer.token("stroke", "stroke")) writer.add(`stroke-[${colorLiteral(stroke)}]`);
+      if (!writer.token("stroke", "strokeWidth") && (stroke.width ?? 1) !== 1) writer.add(`stroke-${px(stroke.width)}`);
+      if (stroke.style && stroke.style !== "solid") writer.add(`border-${stroke.style}`);
+      if (stroke.alignment === "inner") writer.add("border-inside");
+      else if (stroke.alignment === "outer") writer.add("border-outside");
+      if (stroke.hidden === true) writer.add("stroke-hidden");
+    } else if (options.explicitNone && Array.isArray(node.strokes) && node.strokes.length === 0) {
+      writer.add("stroke-none");
+    }
+  } else {
     const stroke = solidPaint(node.strokes, path, "stroke");
     if (stroke) {
       const sides = [["widthTop", "border-t", "strokeWidthTop"], ["widthRight", "border-r", "strokeWidthRight"], ["widthBottom", "border-b", "strokeWidthBottom"], ["widthLeft", "border-l", "strokeWidthLeft"]]
@@ -378,7 +382,10 @@ export function visualClasses(writer, node, type, path, options = {}, ctx = writ
     const prefixes = ["rounded-tl", "rounded-tr", "rounded-br", "rounded-bl"];
     const describe = radius.map((value, index) => writer.bound(fields[index]) ?? `#${value}`);
     if (describe.every((entry) => entry === describe[0])) {
-      if (!writer.token("rounded", "radiusTopLeft") && radius[0]) writer.add(radius[0] >= 9999 ? "rounded-full" : `rounded-${px(radius[0])}`);
+      if (!writer.token("rounded", "radiusTopLeft")) {
+        if (radius[0]) writer.add(radius[0] >= 9999 ? "rounded-full" : `rounded-${px(radius[0])}`);
+        else if (options.explicitNone) writer.add("rounded-none");
+      }
     } else {
       radius.forEach((value, index) => {
         if (!writer.token(prefixes[index], fields[index]) && value) writer.add(`${prefixes[index]}-${px(value)}`);

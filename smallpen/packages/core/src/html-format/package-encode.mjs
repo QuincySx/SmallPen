@@ -575,6 +575,8 @@ function encodeComponent(set, ctx, file) {
     const binding = entry.tokenBindings?.text;
     return JSON.stringify(binding ? { token: ctx.tokenName(binding) } : { text: entry.text ?? "" });
   };
+  const variantPath = (entry) =>
+    JSON.stringify({ d: entry.pathData ?? "", fillRule: entry.fillRule ?? null });
 
   // Variants line up by name path (their own ids can differ); changes are
   // keyed by the default variant's node id: "nodeId\0group" -> classes.
@@ -613,6 +615,9 @@ function encodeComponent(set, ctx, file) {
       if (node.type === "TEXT" && variantText(node) !== variantText(baseNode)) {
         if (!node.text && !node.tokenBindings?.text) throw unsupported(`Component ${set.name}: a variant cannot empty a text`);
         changes.set(`${baseId}\0#text`, variantText(node));
+      }
+      if (node.type === "PATH" && variantPath(node) !== variantPath(baseNode)) {
+        changes.set(`${baseId}\0#path`, variantPath(node));
       }
       if (JSON.stringify(node.tokenBindings?.visible ?? null) !== JSON.stringify(baseNode.tokenBindings?.visible ?? null)) {
         throw unsupported(`Component ${set.name}: data-visible must not differ between variants; hide the layer with hidden in a variant instead`);
@@ -665,7 +670,13 @@ function encodeComponent(set, ctx, file) {
         const [id, group] = key.split("\0");
         residual.set(
           key,
-          group === "#text" ? variantText(base.nodes[id]) : group === "#instance" ? stableJson(base.nodes[id].instance) : baseGroups.get(id).get(group) ?? "",
+          group === "#text"
+            ? variantText(base.nodes[id])
+            : group === "#path"
+              ? variantPath(base.nodes[id])
+              : group === "#instance"
+                ? stableJson(base.nodes[id].instance)
+                : baseGroups.get(id).get(group) ?? "",
         );
       } else residual.set(key, target);
     }
@@ -692,8 +703,12 @@ function encodeComponent(set, ctx, file) {
   return lines.join("\n");
 }
 
-function resetFor(group, classes) {
+function resetFor(group, classes, type) {
   if (classes) return classes;
+  if (type === "PATH") {
+    if (group === "fill") return "fill-none";
+    if (group === "stroke") return "stroke-none";
+  }
   if (Object.hasOwn(GROUP_RESETS, group) && GROUP_RESETS[group]) return GROUP_RESETS[group];
   if (group === "size" || group === "position" || group === "padding" || group === "gap" || group === "layout" || group === "item" || group === "text" || group === "textColor" || group === "pins" || group === "blend") {
     return undefined;
@@ -708,9 +723,10 @@ function ruleLines(rule, base, baseInfo, baseGroups, ctx) {
     const [id, group] = key.split("\0");
     if (!byNode.has(id)) byNode.set(id, { classes: [], text: undefined });
     if (group === "#text") byNode.get(id).text = value;
+    else if (group === "#path") byNode.get(id).path = JSON.parse(value);
     else if (group === "#instance") byNode.get(id).instance = JSON.parse(value);
     else {
-      const classes = resetFor(group, value);
+      const classes = resetFor(group, value, base.nodes[id].type);
       if (classes === undefined) {
         throw unsupported(`A variant removes ${group} from ${base.nodes[id].name}; set it explicitly in that variant instead`);
       }
@@ -754,12 +770,15 @@ function ruleLines(rule, base, baseInfo, baseGroups, ctx) {
         else lines.push(`${open}</sp-use>`);
         continue;
       }
-      const tag = node.type === "TEXT" ? "p" : "div";
+      const tag = node.type === "TEXT" ? "p" : node.type === "PATH" ? "svg" : "div";
       // A text's words, or its string Token as data-text.
       const said = node.type === "TEXT" && change?.text !== undefined ? JSON.parse(change.text) : undefined;
       const dataText = said?.token ? ` data-text="${escapeAttribute(tokenTypeOfName(said.token)?.rest ?? said.token)}"` : "";
       const open = `${indent}<${tag} data-name="${escapeAttribute(node.name)}"${dataText}${classAttr}>`;
-      if (children.size === 0) {
+      if (node.type === "PATH" && change?.path) {
+        const ruleAttr = change.path.fillRule ? ` fill-rule="${escapeAttribute(change.path.fillRule)}"` : "";
+        lines.push(open, `${indent}  <path d="${escapeAttribute(change.path.d)}"${ruleAttr}></path>`, `${indent}</svg>`);
+      } else if (children.size === 0) {
         const text = said && !said.token ? textContent(said.text) : "";
         lines.push(`${open}${text}</${tag}>`);
       } else {
@@ -853,9 +872,17 @@ function overrideTree(source, component, byPart, prefix, depth, path, ctx, compo
       for (const [field, reference] of Object.entries(bindings)) {
         if (reference === null) throw unsupported(`${path}: an override that removes a Token binding is not supported`, { path });
         if (field === "text" || field === "visible") continue;
-        const fieldFor = { fill: "fills", stroke: "strokes", strokeWidth: "strokes", cornerRadius: "cornerRadius", shadow: "shadow", opacity: "opacity", width: "width", height: "height" };
+        const fieldFor = {
+          fill: "fills", stroke: "strokes", strokeWidth: "strokes",
+          cornerRadius: "cornerRadius",
+          radiusTopLeft: "cornerRadius", radiusTopRight: "cornerRadius", radiusBottomRight: "cornerRadius", radiusBottomLeft: "cornerRadius",
+          shadow: "shadow", opacity: "opacity", width: "width", height: "height",
+        };
         if (fieldFor[field] && projected[fieldFor[field]] === undefined) {
-          projected[fieldFor[field]] = part[fieldFor[field]] ?? (field === "fill" ? [{ color: "#000000", type: "solid" }] : 0);
+          const fallback = part[fieldFor[field]] ?? (field === "fill" ? [{ color: "#000000", type: "solid" }] : 0);
+          projected[fieldFor[field]] = field.startsWith("radius") && !Array.isArray(fallback)
+            ? [fallback, fallback, fallback, fallback]
+            : fallback;
         }
       }
       visualClasses(writer, projected, part.type, path, { explicitNone: true });
@@ -879,7 +906,7 @@ function overrideTree(source, component, byPart, prefix, depth, path, ctx, compo
         attrs.push(`props="${escapeAttribute(props.join("; "))}"`);
       }
       if (writer.classes.length) attrs.push(`class="${writer.classes.join(" ")}"`);
-      const tag = part.type === "TEXT" ? "p" : isInstance ? "sp-use" : "div";
+      const tag = part.type === "TEXT" ? "p" : part.type === "PATH" ? "svg" : isInstance ? "sp-use" : "div";
       const open = `${indent}<${tag} ${attrs.join(" ")}>`;
       const innerLines = [];
       if (isInstance && nestedKeys.length) {

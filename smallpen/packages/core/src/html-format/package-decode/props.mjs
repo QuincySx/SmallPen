@@ -24,7 +24,7 @@ export function rawKind(slot, payload) {
       return /^#[0-9a-f]{6}00$/.test(color) ? undefined : ["color", ["color"], color, color];
     }
     if (slot === "text" && number) return ["font size", ["font-size"], number, `${number}px`];
-    if (slot === "border" && number) return ["border width", ["stroke-width"], number, `${number}px`];
+    if ((slot === "border" || slot === "svgStroke") && number) return ["border width", ["stroke-width"], number, `${number}px`];
   }
   return undefined;
 }
@@ -105,7 +105,9 @@ export function combinations(axes) {
 
 export const OVERRIDE_SLOTS = new Set([
   "fill", "textColor", "text", "border", "strokeWidth", "stroke", "strokeStyle", "strokeAlignment",
-  "radius", "radiusTopLeft", "radiusTopRight", "radiusBottomRight", "radiusBottomLeft",
+  "svgFill", "svgStroke",
+  "radius", "radiusTop", "radiusRight", "radiusBottom", "radiusLeft",
+  "radiusTopLeft", "radiusTopRight", "radiusBottomRight", "radiusBottomLeft",
   "shadow", "opacity", "visible", "width", "height", "font", "typography", "lineHeight",
   "letterSpacing", "textAlign", "fontStyle", "textTransform", "textDecoration",
   "verticalAlign", "textDirection",

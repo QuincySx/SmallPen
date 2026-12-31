@@ -111,12 +111,21 @@ export async function provisionFonts(requests, available, sourceIds, styleOf = (
     let font = parsed.get(face.bytes);
     if (!font) {
       const bytes = face.bytes;
-      font = opentype.parse(
-        bytes.buffer.slice(
-          bytes.byteOffset,
-          bytes.byteOffset + bytes.byteLength,
-        ),
-      );
+      try {
+        font = opentype.parse(
+          bytes.buffer.slice(
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+          ),
+        );
+      } catch (error) {
+        const name = face.family ?? face.fontId;
+        const where = face.sourcePath ? ` (${face.sourcePath})` : "";
+        throw new SmallPenError(
+          "invalid_font_blob",
+          `Font "${name}"${where} cannot be parsed by the renderer: ${error?.message ?? "invalid font tables"}. Use a standard TTF, OTF or WOFF font with a format 4 or 12 Unicode cmap table.`,
+        );
+      }
       parsed.set(bytes, font);
     }
     return font;

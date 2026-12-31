@@ -78,6 +78,10 @@ const PREFIX_UTILITIES = new Map([
   ["rounded-tr", { types: ["border-radius"], literal: LENGTH, slot: "radiusTopRight" }],
   ["rounded-br", { types: ["border-radius"], literal: LENGTH, slot: "radiusBottomRight" }],
   ["rounded-bl", { types: ["border-radius"], literal: LENGTH, slot: "radiusBottomLeft" }],
+  ["rounded-t", { types: ["border-radius"], literal: LENGTH, slot: "radiusTop" }],
+  ["rounded-r", { types: ["border-radius"], literal: LENGTH, slot: "radiusRight" }],
+  ["rounded-b", { types: ["border-radius"], literal: LENGTH, slot: "radiusBottom" }],
+  ["rounded-l", { types: ["border-radius"], literal: LENGTH, slot: "radiusLeft" }],
   ["rounded", { types: ["border-radius"], literal: LENGTH, slot: "radius" }],
   ["shadow", { types: ["shadow"], literal: "shadow", slot: "shadow" }],
   ["opacity", { types: ["opacity"], literal: "unit", slot: "opacity" }],
@@ -104,13 +108,13 @@ const PREFIX_UTILITIES = new Map([
   ["max-h", { types: SIZING, literal: LENGTH, slot: "maxHeight" }],
   ["w", { types: SIZING, literal: LENGTH, slot: "width" }],
   ["h", { types: SIZING, literal: LENGTH, slot: "height" }],
-  ["left", { types: [], literal: "signed-length", slot: "x" }],
-  ["top", { types: [], literal: "signed-length", slot: "y" }],
-  ["right", { types: [], literal: "signed-length", slot: "right" }],
-  ["bottom", { types: [], literal: "signed-length", slot: "bottom" }],
-  ["inset-x", { types: [], literal: "signed-length", slot: "insetX" }],
-  ["inset-y", { types: [], literal: "signed-length", slot: "insetY" }],
-  ["inset", { types: [], literal: "signed-length", slot: "inset" }],
+  ["left", { types: SPACING, literal: "signed-length", slot: "x" }],
+  ["top", { types: SPACING, literal: "signed-length", slot: "y" }],
+  ["right", { types: SPACING, literal: "signed-length", slot: "right" }],
+  ["bottom", { types: SPACING, literal: "signed-length", slot: "bottom" }],
+  ["inset-x", { types: SPACING, literal: "signed-length", slot: "insetX" }],
+  ["inset-y", { types: SPACING, literal: "signed-length", slot: "insetY" }],
+  ["inset", { types: SPACING, literal: "signed-length", slot: "inset" }],
   ["z", { types: [], literal: "integer", slot: "zIndex" }],
   ["type", { types: ["typography"], literal: undefined, slot: "typography" }],
   ["font", { types: ["font-family", "font-weight"], literal: "font", slot: "font" }],
@@ -121,7 +125,7 @@ const PREFIX_UTILITIES = new Map([
   ["blur", { types: [], literal: "blur", slot: "blur" }],
   ["rotate", { types: [], literal: "angle", slot: "rotation" }],
   ["fill", { types: ["color"], literal: "color", slot: "svgFill" }],
-  ["stroke", { types: ["color"], literal: "color-or-length", slot: "svgStroke" }],
+  ["stroke", { types: ["color", "stroke-width"], literal: "color-or-length", slot: "svgStroke" }],
 ]);
 
 const PREFIXES_BY_LENGTH = [...PREFIX_UTILITIES.keys()].sort(
@@ -237,6 +241,8 @@ const KEYWORDS = new Map([
   ["stroke-hidden", [["strokeHidden", true]]],
   ["stroke-shown", [["strokeHidden", false]]],
   ["bg-none", [["fill", null]]],
+  ["fill-none", [["svgFill", null]]],
+  ["stroke-none", [["stroke", null]]],
   ["rounded-none", [["radius", { value: 0 }]]],
   ["shadow-none", [["shadow", null]]],
   ["blur-none", [["blur", null]]],
@@ -278,18 +284,28 @@ export function alphaFromByte(byte) {
   return Math.round((byte / 255) * 1000) / 1000;
 }
 
+function parseRgbColor(text) {
+  const trimmed = String(text).trim();
+  const rgb =
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+%?)\s*)?\)$/i.exec(trimmed) ??
+    /^rgba?\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*(?:\/\s*([\d.]+%?)\s*)?\)$/i.exec(trimmed);
+  if (!rgb) return undefined;
+  const channels = [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])];
+  if (channels.some((value) => !Number.isFinite(value) || value < 0 || value > 255)) return undefined;
+  const hexChannel = (value) => Math.round(value).toString(16).padStart(2, "0");
+  let alpha = "";
+  if (rgb[4] !== undefined) {
+    const rawAlpha = rgb[4].endsWith("%") ? Number(rgb[4].slice(0, -1)) / 100 : Number(rgb[4]);
+    if (!Number.isFinite(rawAlpha) || rawAlpha < 0 || rawAlpha > 1) return undefined;
+    if (rawAlpha < 1) alpha = Math.round(rawAlpha * 255).toString(16).padStart(2, "0");
+  }
+  return `#${hexChannel(channels[0])}${hexChannel(channels[1])}${hexChannel(channels[2])}${alpha}`;
+}
+
 export function normalizeHex(text) {
   if (String(text).trim().toLowerCase() === "transparent") return "#00000000";
-  const rgb = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+%?)\s*)?\)$/i.exec(String(text).trim());
-  if (rgb) {
-    const channel = (value) => Math.max(0, Math.min(255, Math.round(Number(value)))).toString(16).padStart(2, "0");
-    let alpha = "";
-    if (rgb[4] !== undefined) {
-      const value = rgb[4].endsWith("%") ? Number(rgb[4].slice(0, -1)) / 100 : Number(rgb[4]);
-      if (value < 1) alpha = Math.round(Math.max(0, value) * 255).toString(16).padStart(2, "0");
-    }
-    return `#${channel(rgb[1])}${channel(rgb[2])}${channel(rgb[3])}${alpha}`;
-  }
+  const rgb = parseRgbColor(text);
+  if (rgb) return rgb;
   let hex = String(text).toLowerCase();
   if (hex.length === 4) hex = `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`;
   return hex;
@@ -342,6 +358,7 @@ export function parseShadow(text) {
       if (part === "inset") layer.inset = true;
       else if (part === "hidden") layer.hidden = true;
       else if (HEX.test(part)) color = normalizeHex(part);
+      else if (parseRgbColor(part)) color = parseRgbColor(part);
       else {
         const value = parseLength(part, { signed: true });
         if (value === undefined) return undefined;
@@ -869,11 +886,16 @@ const STEP_SLOTS = new Set([
   "x", "y", "right", "bottom", "inset", "insetX", "insetY", "size",
 ]);
 const CONTAINER_SLOTS = new Set(["width", "minWidth", "maxWidth"]);
-const RADIUS_SLOTS = new Set(["radius", "radiusTopLeft", "radiusTopRight", "radiusBottomRight", "radiusBottomLeft"]);
+const RADIUS_SLOTS = new Set([
+  "radius",
+  "radiusTop", "radiusRight", "radiusBottom", "radiusLeft",
+  "radiusTopLeft", "radiusTopRight", "radiusBottomRight", "radiusBottomLeft",
+]);
 const SIDE_WIDTH_SLOTS = new Set(["strokeWidthTop", "strokeWidthRight", "strokeWidthBottom", "strokeWidthLeft"]);
+const OFFSET_SLOTS = new Set(["x", "y", "right", "bottom", "inset", "insetX", "insetY"]);
 // -left-4, -inset-1, -tracking-wide: the only values that may be negative.
-const SIGNED_SLOTS = new Set(["x", "y", "right", "bottom", "inset", "insetX", "insetY", "letterSpacing"]);
-const BARE = new Set(["rounded", "shadow", "blur", "backdrop-blur"]);
+const SIGNED_SLOTS = new Set([...OFFSET_SLOTS, "letterSpacing"]);
+const BARE = new Set(["rounded", "rounded-t", "rounded-r", "rounded-b", "rounded-l", "shadow", "blur", "backdrop-blur"]);
 
 function raw(slot, payload) {
   return { slots: [[slot, { ...payload, literal: true }]] };
@@ -958,11 +980,21 @@ function resolveClassUncached(className, tokens) {
     const positive = resolveClassUncached(className.slice(1), tokens);
     if (positive.error) return positive;
     const signed = positive.slots.length > 0 && positive.slots.every(([slot, payload]) =>
-      SIGNED_SLOTS.has(slot) && payload && !payload.token && (typeof payload.value === "number" || typeof payload.em === "number"));
+      SIGNED_SLOTS.has(slot) && payload && (
+        (payload.token && OFFSET_SLOTS.has(slot)) ||
+        (!payload.token && (typeof payload.value === "number" || typeof payload.em === "number"))
+      ));
     if (!signed) return failure(`${className}: only left, top, right, bottom, inset and tracking take a minus`);
     return {
       ...positive,
-      slots: positive.slots.map(([slot, payload]) => [slot, payload.em !== undefined ? { ...payload, em: -payload.em } : { ...payload, value: -payload.value }]),
+      slots: positive.slots.map(([slot, payload]) => [
+        slot,
+        payload.token
+          ? { ...payload, negate: true }
+          : payload.em !== undefined
+            ? { ...payload, em: -payload.em }
+            : { ...payload, value: -payload.value },
+      ]),
     };
   }
   if (BARE.has(className)) {
@@ -1046,8 +1078,9 @@ function resolveClassUncached(className, tokens) {
       if (opacity) return failure(`${className}: ${opacity}`);
     }
     // rounded-full is a pill or a circle, as in Tailwind, unless a
-    // --radius-full Token says otherwise.
+    // --radius-full Token says otherwise; rounded-*-none zeroes those corners.
     if (rest === "full" && utility.slot.startsWith("radius")) return { slots: [[utility.slot, { value: 9999, literal: true }]] };
+    if (rest === "none" && utility.slot.startsWith("radius")) return { slots: [[utility.slot, { value: 0 }]] };
     if (utility.types.length === 0) {
       return {
         error: {
